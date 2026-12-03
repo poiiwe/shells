@@ -13,7 +13,7 @@ shells/
 │   ├── status.sh                   # ServerStatus-Rust 管理脚本 (v1.7.6)
 │   └── archive/                    # 历史版本 (v1.7.3, v1.7.5)
 └── tcp-tune/
-    ├── tcp-tune.sh                 # Linux TCP/qdisc 完整调优工具 (v3.6.3)
+    ├── tcp-tune.sh                 # Linux TCP/qdisc 完整调优工具 (v3.6.4)
     ├── tcp-tune-lite.sh            # 轻量版 TCP 调优 + 高丢包链路加固 (v1.3.0)
     ├── tcp-tune-vless.sh           # VLESS 代理节点安全自适应调优 (v3.3.0)
     ├── tcp-tune-cleanup.sh         # 旧版 tcp-tune 独立清理工具 (v1.0.1)
@@ -26,7 +26,7 @@ shells/
 | --- | --- | --- | --- |
 | `remnawave` | `install_remnawave.sh` | - | Debian/Ubuntu 自动安装 Docker 并部署 `remnawave-node` |
 | `serverstatus` | `status.sh` | v1.7.6 | ServerStatus-Rust 服务端/客户端安装、配置、升级、备份与恢复 |
-| `tcp-tune` | `tcp-tune.sh` | v3.6.3 | 吞吐导向的完整 TCP/qdisc 调优助手（BBR/FQ/CAKE/自适应整形/诊断/回滚） |
+| `tcp-tune` | `tcp-tune.sh` | v3.6.4 | 吞吐导向的完整 TCP/qdisc 调优助手（BBR/FQ/CAKE/自适应整形/诊断/回滚） |
 | `tcp-tune` | `tcp-tune-lite.sh` | v1.3.0 | 轻量版调优：BBR + FQ + BDP 缓冲上限 + 高丢包/高延迟代理链路加固 |
 | `tcp-tune` | `tcp-tune-vless.sh` | v3.3.0 | 面向 VLESS/TCP 代理节点的安全自适应调优脚本 |
 | `tcp-tune` | `tcp-tune-cleanup.sh` | v1.0.1 | 独立清理旧版 `tcp-tune` 配置、systemd 服务与备份残留 |
@@ -70,20 +70,28 @@ bash status.sh -un -c             # 卸载 Client
 
 ### 3. TCP 网络调优 (`tcp-tune/`)
 
-#### 完整版 (`tcp-tune.sh`, v3.6.3)
+#### 完整版 (`tcp-tune.sh`, v3.6.4)
 
 适合需要完整菜单、多模式切换（`throughput` / `balanced` / `latency` / `cake` / `adaptive`）、连接诊断及回滚能力的服务器。
 
 ```bash
+# 远程管道非交互一键优化（无需先下载文件）
+curl -fsSL https://raw.githubusercontent.com/poiiwe/shells/main/tcp-tune/tcp-tune.sh \
+  | sudo bash -s -- auto --resolve-conflicts --nic-tune
+
+# 下载到本地使用（支持菜单、安装 tcp-tune 命令与模式切换）
 curl -fsSLO https://raw.githubusercontent.com/poiiwe/shells/main/tcp-tune/tcp-tune.sh
 
 sudo bash tcp-tune.sh                                          # 打开交互式主菜单
-sudo bash tcp-tune.sh quick                                    # 快速向导
-sudo bash tcp-tune.sh setup --mbps 1000 --rtt-line mobile --yes # 应用并安装 tcp-tune 命令
+sudo bash tcp-tune.sh auto                                     # 非交互一键优化（全自动默认参数）
+sudo bash tcp-tune.sh setup --mbps 1000 --rtt-ms 180 \
+  --resolve-conflicts --nic-tune --yes                         # 非交互应用并安装 tcp-tune 命令
 bash tcp-tune.sh status                                        # 查看当前状态
 bash tcp-tune.sh diagnose --test-port 5858                     # 测速期间诊断连接瓶颈
-sudo bash tcp-tune.sh restore                                  # 撤销最近一次配置
-sudo bash tcp-tune.sh uninstall                                # 彻底恢复初始配置
+sudo bash tcp-tune.sh restore --yes                            # 撤销最近一次配置
+sudo bash tcp-tune.sh uninstall --dry-run                      # 预览卸载计划
+sudo bash tcp-tune.sh uninstall --yes                          # 恢复初始配置（保留命令与备份）
+sudo bash tcp-tune.sh uninstall --purge --yes                  # 彻底卸载（含命令与备份）
 ```
 
 #### 轻量版 (`tcp-tune-lite.sh`, v1.3.0)

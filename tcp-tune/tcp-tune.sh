@@ -2,6 +2,22 @@
 # tcp-tune.sh - throughput-oriented Linux TCP/qdisc tuning assistant
 # License: MIT
 #
+# v3.6.4:
+# · 优化 TCP 缓存参数数值模型：
+#   - 为所有场景（含 bulk/balanced/latency）引入明确单连接硬上限与分档全局 tcp_mem 预算，避免大内存主机溢出或过度占用。
+#   - 缓冲区上限统一按 1 MiB 边界对齐（极小内存按 256 KiB），并按场景设定合理下限（latency 1MiB / balanced 2MiB / streaming&bulk 4MiB）。
+#   - 初始缓冲（tcp_rmem/tcp_wmem 中间值）改为按内存与场景分档（128K-512K / 16K-128K），避免小内存高并发 VPS 触发 tcp_mem 内存压力。
+#   - 修正 tcp_limit_output_bytes（TSQ）按瓶颈线速约 1-2ms 推算（128K-1MiB），不再错误乘以远端 RTT 放大至 16MiB。
+#   - 收紧 optmem_max（64K-256K）并对齐 qdisc memory_limit；保留两位小数 --curve 精度；预览与 status 增加 tcp_rmem/tcp_wmem 及倍率告警。
+# · 完善非交互一键模式与帮助文档：
+#   - 新增 `auto` 子命令与 `--non-interactive` 参数，支持省略子命令直接传参（如 `sudo bash tcp-tune.sh --yes`）及管道一键运行。
+#   - 非交互 `auto`/`quick`/`setup` 未指定带宽时自动检测网卡速率或默认 1000 Mbps；未指定 RTT 时依次测移动/电信，ICMP 不可达时安全回退 150 ms（显式 `--rtt-line`/`--rtt-host` 仍严格校验）。
+#   - 支持参数与子命令任意顺序组合，彻底消除 `--yes`/`--non-interactive` 下的残留交互提示；重构 `--help` 分组说明与实战示例。
+# · 完善卸载功能：
+#   - 支持 `uninstall --dry-run` 预览、`--remove-cli` 移除 `/usr/local/sbin/tcp-tune`、`--purge` 彻底清理命令与备份，交互模式提供分层卸载选项。
+#   - 缺少或损坏 baseline 时自动提供安全兜底卸载（停用/移除服务与配置、保留吸收的非管理 sysctl、先重载 sysctl 并回退 default_qdisc 再清除 CAKE/FQ 队列与 RPS）。
+#   - 修复 Debian 13 (iproute2-6.15) 回放 `fq` 默认 `weights`/`bands/priomap` 报错问题，并支持从已有快照 `qdisc.txt` 自动重建兼容回放脚本。
+#   - 修复预览阶段未提示 `/etc/sysctl.d` 冲突文件（含后置覆盖文件）、卸载/回滚残留 unit 启用链接、基线含旧版 tcp-tune 被误还原及后续 `--resolve-conflicts` 删除文件漏恢复等问题。
 # v3.6.3:
 # · 修复自适应调速命令缺少 qdisc 类型 `cake`，导致 `tc qdisc change` 必然失败的问题。
 # · 修复 qdisc 回滚回放：`cake` 的 `bandwidth unlimited` 归一化为 `unlimited`，剥离 `limit`/`flow_limit` 的 `p` 与 `quantum`/`initial_quantum` 的 `b` 显示后缀，修复默认 `mq 0:` 根队列句柄变化导致 `parent :N` 失败。
@@ -46,7 +62,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="3.6.3"
+VERSION="3.6.4"
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 CLI_FILE="/usr/local/sbin/tcp-tune"
 CONFIG_FILE="/etc/sysctl.d/99-tcp-tune.conf"
@@ -61,6 +77,7 @@ ADAPT_SERVICE_FILE="/etc/systemd/system/tcp-tune-adapt.service"
 ADAPT_TIMER_FILE="/etc/systemd/system/tcp-tune-adapt.timer"
 ADAPT_SERVICE_NAME="tcp-tune-adapt.service"
 ADAPT_TIMER_NAME="tcp-tune-adapt.timer"
+MANAGED_UNITS=("$ADAPT_TIMER_NAME" "$ADAPT_SERVICE_NAME" "$QDISC_SERVICE_NAME" "tcp-tune-runtime.service")
 ADAPT_STATE_DIR="/var/lib/tcp-tune"
 ADAPT_STATE_FILE="/var/lib/tcp-tune/adapt.state"
 BACKUP_ROOT="/var/backups/tcp-tune"
@@ -98,6 +115,7 @@ MEMORY_MIB=""
 PROFILE="streaming"
 CURVE="0.8"
 CURVE_STEP=8
+CURVE_PCT=80
 QDISC_REQUEST="fq"
 QDISC=""
 CC_REQUEST="bbr"
@@ -122,7 +140,11 @@ RETRANS_POLICY="throughput"
 FQ_PIE_FLOWS_REQUEST="auto"
 FQ_PIE_FLOWS=""
 ASSUME_YES=0
+NON_INTERACTIVE=0
+AUTO_FLAG_SEEN=0
 DRY_RUN=0
+UNINSTALL_REMOVE_CLI=0
+UNINSTALL_PURGE=0
 TUNING_EXPLICIT=0
 RESOLVE_CONFLICTS=0
 ABSORB_ORPHANS=0
@@ -213,11 +235,12 @@ reset_session_defaults() {
   RTT_MS=""; RTT_HOST=""; RTT_LINE=""; RTT_SOURCE="manual"
   RTT_AVG_MS=""; RTT_JITTER_MS=""; RTT_RECEIVED=""; RTT_LOSS_PCT=""
   MEMORY_MIB=$(detect_memory_mib)
-  CURVE="0.8"; CURVE_STEP=8
+  CURVE="0.8"; CURVE_STEP=8; CURVE_PCT=80
   ROLE="host"; IFACE="auto"
   TUNE_RPS="auto"; NIC_TUNE=0
   FQ_PIE_FLOWS_REQUEST="auto"; FQ_PIE_FLOWS=""
   TUNING_EXPLICIT=0; RESOLVE_CONFLICTS=0; ABSORB_ORPHANS=0
+  UNINSTALL_REMOVE_CLI=0; UNINSTALL_PURGE=0
 }
 
 honor_queue_choice() {
@@ -278,101 +301,187 @@ save_link_settings() {
 }
 
 usage() {
+  printf 'tcp-tune.sh v%s — Linux TCP / qdisc 性能调优助手（支持交互菜单与非交互一键部署）\n' "$VERSION"
   cat <<'EOF'
-tcp-tune.sh - 交互式 Linux TCP 调优工具
 
-用法：
-  sudo bash tcp-tune.sh              # 推荐：打开交互式主菜单
-  sudo bash tcp-tune.sh quick        # 快速向导：带宽、RTT、模式
-  sudo bash tcp-tune.sh setup --mbps 1000 --rtt-line mobile --yes
-                                    # 一次应用并安装 tcp-tune 命令
-  sudo bash tcp-tune.sh install --yes # 只安装命令，不改网络
-  sudo bash tcp-tune.sh wizard
-  bash tcp-tune.sh preview [参数]
-  sudo bash tcp-tune.sh apply [参数]
-  sudo bash tcp-tune.sh switch --mode throughput  # 复用已应用的带宽、RTT、网卡
-  sudo bash tcp-tune.sh restore [--yes]
-  sudo bash tcp-tune.sh uninstall [--yes]
-  bash tcp-tune.sh status
-  bash tcp-tune.sh diagnose          # 测速过程中运行：窗口、内存和连接诊断
-  bash tcp-tune.sh diagnose --test-port 5858  # 仅显示该测速端口的活动连接
-  bash tcp-tune.sh --version         # 确认版本和实际运行文件
-  bash tcp-tune.sh rtt               # 交互选择移动、电信或自定义目标
-  bash tcp-tune.sh rtt --rtt-line mobile
-  bash tcp-tune.sh rtt --rtt-host IP或域名
+================================================================================
+一、常用子命令速览
+================================================================================
+  【交互与一键部署】
+    sudo bash tcp-tune.sh                         # 打开交互式主菜单（无参数默认）
+    sudo bash tcp-tune.sh auto [参数]             # 非交互一键优化（等价于 quick --yes）
+    sudo bash tcp-tune.sh quick [参数]            # 快速优化；加 --yes 即全自动运行
+    sudo bash tcp-tune.sh setup [参数]            # 一次完成网络优化并安装 /usr/local/sbin/tcp-tune 命令
+    sudo bash tcp-tune.sh install [--yes]         # 仅安装/更新 tcp-tune 命令，不修改网络
+    sudo bash tcp-tune.sh wizard                  # 完整交互向导（逐项配置所有高级参数）
 
-参数：
-  --mbps N             简写：将本地和服务器带宽都设为 N（已知瓶颈容量）
-  --bandwidth-mbps N   等价于 --mbps；不会测速，也不会自动猜测带宽
-  --local-mbps N        本地接入带宽（Mbps）
-  --server-mbps N       服务器端口带宽（Mbps）
-  --rtt-ms N            典型往返延迟（ms）
-  --rtt-host HOST       ping 指定 IP/域名 5 次，平均 RTT 向上取整到 10ms；可代替 --rtt-ms
-  --rtt-line LINE       mobile（移动：120.222.50.77）| telecom（电信：60.235.1.202）
-                        --rtt-ms / --rtt-host / --rtt-line 三选一
-  --memory-mib N        用于计算的内存；默认自动检测
-  --profile NAME        balanced | streaming（默认，含单流缓冲优化）| latency | bulk
-  --mode NAME           throughput（默认：BBR+FQ+不整形）| balanced | latency | cake | adaptive
-                        参数按从左到右生效，后面的选项覆盖前面的选项
-  --qdisc NAME          auto | fq（默认）| fq_pie | cake
-  --cc NAME             auto | bbr（默认，需要内核支持）| cubic
-  --role NAME           host（代理/VPS）| router（转发设备）
-  --interface NAME      出口网卡；默认自动检测
-  --curve N             缓冲/队列倍率 0.1-1.0；默认 0.8（不修改 BBR 算法的发送增益）
-  --cake-rate-mbps N    CAKE 的显式整形速率（等价于固定整形 N Mbps，并启用 CAKE）
-  --shape MODE          出口整形：off（默认，不整形）| auto（固定）| adapt（自适应）| N(Mbps)
-                        adapt = 以瓶颈带宽为上限，按实测重传率自动升降速
-                                （持续较高重传时退让、状况改善后回升；需 systemd）
-                        auto  = 按瓶颈带宽 min(local,server) 定速，不自动调整
-                        off   = cake 显式 unlimited，清除上次限速
-                        整形只作用于本机出口；效果取决于线路与服务器性能
-  --adapt               等价于 --shape adapt
-  --retrans-policy NAME throughput（默认）| balanced，仅自适应整形时生效
-                        throughput：≤1% 每窗回升，1%-3% 保持并定期探测；>3% 连续两窗降 6%
-                                    >8% 立即降 15%；默认采样间隔 30 秒
-                        balanced：≤0.3% 两窗回升，>2% 即温和退让
-                        这些是整机 TCP 统计的启发式阈值，不是线路最优丢包率
-  --fq-pie-flows N      FQ-PIE 流表大小；auto=按连接容量推算（默认），范围 256-65536
-  --rps MODE            auto | on | off
-  --nic-tune            尝试开启 GRO/GSO/TSO 等吞吐型 offload
-  --test-port N         diagnose 专用：筛选源/目标端口 N（1-65535）
-  --resolve-conflicts   备份并删除包含冲突参数的整个旧配置文件
-  --absorb-orphans      把“存在但开机不会生效”的 sysctl 文件（如 systemd 不读的
-                        /etc/sysctl.conf）中的键并入本工具配置，配合
-                        --resolve-conflicts 即可真正做到只留一个文件
-  --yes                 跳过确认
-  --dry-run             只测量并预览方案，不安装命令、不修改网络/配置
-  --verbose             显示完整 sysctl 配置与 tc 命令（默认仅显示摘要）
-  --no-color            禁用颜色
-  -h, --help            显示帮助
-  -V, --version         显示版本和实际运行文件
+  【显式应用、预览与模式切换】
+    bash tcp-tune.sh preview [参数]               # 仅计算并预览方案，不修改任何系统设置
+    sudo bash tcp-tune.sh apply [参数]            # 严格按显式链路参数应用（需带宽与 RTT）
+    sudo bash tcp-tune.sh switch [参数]           # 复用上次保存的带宽/RTT/网卡，快速切换模式
 
-示例：
-  sudo bash tcp-tune.sh setup --mbps 1000 --rtt-line mobile --yes
-  sudo tcp-tune switch --mode adaptive --yes
-  sudo tcp-tune switch --mode throughput --yes
-  sudo tcp-tune switch --mode adaptive --retrans-policy throughput --yes
-  sudo tcp-tune switch --qdisc cake --shape off --yes
-  sudo tcp-tune switch --mode throughput --dry-run
-  sudo bash tcp-tune.sh apply --local-mbps 1000 --server-mbps 500 \
-    --rtt-ms 180 --profile streaming --qdisc fq --curve 0.8
-  bash tcp-tune.sh preview --local-mbps 1000 --server-mbps 500 --rtt-line telecom
+  【状态检查、测速与排错】
+    bash tcp-tune.sh status                       # 查看内核算法、缓冲、队列、重传率与持久化状态
+    bash tcp-tune.sh diagnose [--test-port 端口]  # 测速期间运行：诊断窗口限制、缓冲与活动连接
+    bash tcp-tune.sh rtt [--rtt-line|--rtt-host]  # 单独测量到移动/电信或自定义目标的 RTT
 
-quick/setup 在非交互环境默认测试移动 RTT；ICMP 不通即失败，不会猜测 RTT。
-可用 --rtt-ms N 跳过 ping。apply/preview 保留原来的显式参数要求。
-重复 setup 会更新已有 tcp-tune 命令并重新应用；每次应用均保留独立备份。
-uninstall 恢复调优前的网络设置，保留 tcp-tune 命令供以后使用。
-默认调优已包含单流缓冲优化，无需单独选择；旧 single 参数自动映射到默认配置。
-缓冲上限按带宽×RTT 与内存预算计算，不固定套用 15MB/64MB。
-诊断会显示 tcp_notsent_lowat 等旧设置；不把 4096 当作通用吞吐优化值。
-tcp_adv_win_scale 自 Linux 6.6 起废弃；不靠它增加现代内核的窗口。
-默认 streaming 场景增加缓冲上限并保留自动调节；上限不是预分配内存，也不保证达到目标带宽。
-带宽应填可信瓶颈容量（可参考同端点多流测速），不要把当前低单流速度当作容量上限。
-RTT 请尽量使用实际测速路径；移动/电信测试地址不能代表所有业务目的地。
-高 RTT 单流吞吐需要两端配合：iperf3 -R 的接收端是客户端，请同时检查客户端 tcp_rmem。
-net.core.rmem_max/wmem_max 限制显式 SO_RCVBUF/SO_SNDBUF；TCP 自动调节另受 tcp_rmem/tcp_wmem 上限约束。
-iperf3 -w 会显式设置两端 socket 缓冲，可能关闭接收自动调节；应与不带 -w 的测试分别对照。
-不要为修复对端窗口限制而盲目启用出口整形；接收端调优同样需要内存预算与原值备份。
+  【回滚与卸载】
+    sudo bash tcp-tune.sh restore [--yes]         # 撤销最近一次应用，恢复上一份快照
+    sudo bash tcp-tune.sh uninstall [--dry-run] [--remove-cli] [--purge] [--yes]
+                                                  # 卸载配置并恢复调优前设置（支持预览与彻底清理）
+
+  提示：支持省略子命令直接传参（如 `sudo bash tcp-tune.sh --yes`），将自动按 `quick` 一键优化处理；
+        参数与子命令可任意顺序组合，同名调优参数按从左到右覆盖生效。
+
+================================================================================
+二、命令行参数详解
+================================================================================
+  【链路与硬件参数】
+    --mbps N                 快捷参数：将本地宽带与服务器端口带宽同时设为 N（Mbps）
+    --bandwidth-mbps N       等价于 --mbps；请填写实测瓶颈容量，脚本不会主动跑满测速
+    --local-mbps N           本地接入带宽（Mbps），与 --server-mbps 搭配取较小值算 BDP
+    --server-mbps N          服务器出口/端口带宽（Mbps）
+    --rtt-ms N               手动指定典型往返延迟（ms，1-10000），跳过 ICMP 探测
+    --rtt-line LINE          自动探测内置线路 RTT：
+                               mobile  = 移动参考节点（120.222.50.77）
+                               telecom = 电信参考节点（60.235.1.202）
+    --rtt-host HOST          ping 指定 IP/域名 5 次，平均 RTT 向上取整到 10 ms
+                             （--rtt-ms / --rtt-line / --rtt-host 三选一）
+    --memory-mib N           用于计算缓冲与 tcp_mem 的内存容量（MiB）；默认自动检测 MemTotal
+    --interface NAME         指定出口网卡；默认 auto（自动检测默认路由出口网卡）
+
+  【调优模式与算法】
+    --mode NAME              一键预设模式（后面单独指定的 --qdisc/--cc/--shape 会覆盖预设）：
+                               throughput（默认）: BBR + FQ + 不整形 + streaming 单流缓冲优化
+                               balanced          : BBR + FQ-PIE + 不整形 + 综合均衡缓冲
+                               latency           : BBR + FQ-PIE + 不整形 + 紧凑低延迟缓冲
+                               cake              : BBR + CAKE 固定整形（按瓶颈带宽限速）
+                               adaptive          : BBR + CAKE 自适应整形（按重传率自动调速，需 systemd）
+    --profile NAME           缓冲与队列场景策略：
+                               streaming（默认） : 代理/视频/高延迟单流吞吐（3.75×-6.0× BDP，上限 ≤256 MiB）
+                               balanced          : 综合业务均衡（2.2×-4.0× BDP，上限 ≤64 MiB）
+                               latency           : 游戏/实时交互低延迟（1.6×-2.5× BDP，上限 ≤32 MiB）
+                               bulk              : 大文件/多连接批量传输（4.25×-6.5× BDP，上限 ≤256 MiB）
+    --cc NAME                拥塞控制算法：bbr（默认，不支持则报错）| cubic | auto（优先 BBR，否则降级 Cubic）
+    --qdisc NAME             队列调度算法：fq（默认，配合 BBR pacing）| fq_pie | cake | auto
+    --curve N                缓冲/队列激进倍率（0.1-1.0，支持两位小数如 0.75；默认 0.8，不改 BBR 增益）
+    --role NAME              机器角色：host（默认，VPS/代理主机）| router（网关/转发设备）
+
+  【出口整形与网卡优化】
+    --shape MODE             出口整形策略（仅 CAKE 支持可靠整形；选 fq/fq_pie 会自动关闭整形）：
+                               off（默认） : 关闭整形（CAKE 下显式设 unlimited 清除旧限速）
+                               auto        : 按瓶颈带宽固定限速（受单核 ~500 Mbps 安全上限保护）
+                               adapt       : 自适应调速（以瓶颈带宽为上限，每 30 秒按整机重传率升降）
+                               N（正整数） : 自定义固定整形速率（Mbps）
+    --adapt                  等价于 --shape adapt
+    --cake-rate-mbps N       启用 CAKE 并固定整形为 N Mbps（等价于 --qdisc cake --shape N）
+    --retrans-policy NAME    自适应调速重传策略（仅 --shape adapt 时生效）：
+                               throughput（默认）: ≤1% 快速回升，1%-3% 定期探测，连续 >3% 降 6%，>8% 立即降 15%
+                               balanced          : ≤0.3% 两窗回升，>2% 温和退让（对丢包更敏感）
+    --fq-pie-flows N         FQ-PIE 流表桶数：auto（默认，按连接容量推算）或 256-65536
+    --rps MODE               多核软中断分发 RPS/RFS：auto（单 RX 队列且多核时自动开启）| on | off
+    --nic-tune               尝试开启网卡 GRO / GSO / TSO / checksum 等吞吐型硬件卸载
+
+  【配置清理、卸载与诊断】
+    --resolve-conflicts      备份并移除 /etc 下含冲突 TCP 参数的旧 sysctl 文件（自动保留其中的非调优键）
+    --absorb-orphans         吸收存在但开机不会生效的孤儿 sysctl 文件（如 systemd 未加载的 /etc/sysctl.conf）
+    --remove-cli             仅用于 uninstall：卸载网络配置的同时删除 /usr/local/sbin/tcp-tune 命令
+    --purge                  仅用于 uninstall：彻底卸载（同时删除 tcp-tune 命令、全部备份与锁文件）
+    --test-port N            仅用于 diagnose：按本机源/目标端口 N（1-65535）筛选活动连接
+
+  【运行控制】
+    -y, --yes                跳过所有交互确认（非交互自动化执行必选，auto 子命令默认自带）
+    --non-interactive        强制非交互模式（等价于 --yes，且绝不弹出任何交互菜单或输入提示）
+    --dry-run                仅预览执行计划与参数，不修改网络、配置或文件（支持 apply/quick/setup/uninstall 等）
+    --verbose                预览时打印完整生成的 sysctl 配置文件与 tc 命令
+    --no-color               禁用终端彩色输出（适合日志采集、CI/CD 与批量运维）
+    -V, --version            显示当前版本号与实际运行文件路径
+    -h, --help               显示本帮助说明
+
+================================================================================
+三、详细使用示例（带中文说明）
+================================================================================
+  1. 非交互一键优化（零配置，最省心）
+     # 本地脚本零参数一键优化：自动检测内存/网卡，默认 BBR+FQ+streaming，
+     # 带宽默认按网卡速率或 1000 Mbps，RTT 自动探测移动→电信（ICMP 不通回退 150 ms）
+     sudo bash tcp-tune.sh auto
+
+     # 效果相同，通过省略子命令直接传 --yes 触发一键优化
+     sudo bash tcp-tune.sh --yes
+
+     # 远程一行命令直接拉取并完成非交互优化（不下载文件，适合新机初始化）
+     curl -fsSL https://raw.githubusercontent.com/poiiwe/shells/main/tcp-tune/tcp-tune.sh \
+       | sudo bash -s -- auto --resolve-conflicts --nic-tune
+
+  2. 生产服务器推荐：指定真实带宽/RTT + 清理冲突 + 安装 tcp-tune 命令
+     # 先下载脚本，再一次完成优化并安装 /usr/local/sbin/tcp-tune 命令（推荐）
+     curl -fsSLO https://raw.githubusercontent.com/poiiwe/shells/main/tcp-tune/tcp-tune.sh
+     sudo bash tcp-tune.sh setup --mbps 1000 --rtt-ms 180 \
+       --resolve-conflicts --absorb-orphans --nic-tune --yes
+
+     # 兼容不确定是否支持 BBR 的多机批量部署（无 BBR 时自动降级 Cubic，无彩色输出）
+     sudo bash tcp-tune.sh auto --mbps 500 --rtt-ms 160 --cc auto --resolve-conflicts --no-color
+
+  3. 仅预览方案，不改动任何系统配置（强烈建议首次上生产前运行）
+     # 查看默认一键方案的完整 sysctl 配置和 tc 命令
+     bash tcp-tune.sh auto --mbps 1000 --rtt-ms 180 --dry-run --verbose
+
+     # 预览不对称链路（本地 1000M、服务器 500M，测电信线路 RTT，低延迟模式）
+     bash tcp-tune.sh preview --local-mbps 1000 --server-mbps 500 \
+       --rtt-line telecom --mode latency --verbose
+
+  4. 复用已保存链路参数，一键切换调优模式（无需重复填带宽与 RTT）
+     # 切换为 CAKE 自适应整形（晚高峰高重传自动退让、通畅时自动回升）
+     sudo tcp-tune switch --mode adaptive --retrans-policy throughput --yes
+
+     # 切换为 CAKE 固定 600 Mbps 整形
+     sudo tcp-tune switch --cake-rate-mbps 600 --yes
+
+     # 切回纯吞吐优先模式（BBR + FQ + 不限速）
+     sudo tcp-tune switch --mode throughput --yes
+
+     # 切换前先预览变化
+     sudo tcp-tune switch --mode balanced --dry-run --verbose
+
+  5. 日常状态巡检、延迟测量与测速瓶颈诊断
+     # 查看当前拥塞算法、rmem/wmem、tcp_rmem/tcp_wmem、qdisc 与整机重传率
+     bash tcp-tune.sh status
+
+     # 在 iperf3 测速进行时，针对 5201 端口诊断是否受对端窗口（rwnd）或发送缓冲（sndbuf）限制
+     bash tcp-tune.sh diagnose --test-port 5201
+
+     # 单独测试自定义目标 RTT（例如客户端所在地域节点）
+     bash tcp-tune.sh rtt --rtt-host 1.1.1.1
+
+  6. 安全回滚与分层卸载
+     # 仅撤销最近一次应用（恢复到上一步配置）
+     sudo bash tcp-tune.sh restore --yes
+
+     # 卸载前先预览将会恢复/删除哪些服务、文件与队列（不作任何修改）
+     sudo bash tcp-tune.sh uninstall --dry-run
+
+     # 标准卸载：恢复首次调优前的网络配置（缺基线时自动兜底清理），保留命令与历史备份
+     sudo bash tcp-tune.sh uninstall --yes
+
+     # 卸载网络配置的同时移除 /usr/local/sbin/tcp-tune 命令（保留备份）
+     sudo bash tcp-tune.sh uninstall --remove-cli --yes
+
+     # 彻底卸载：恢复网络设置并删除 tcp-tune 命令、所有历史备份与锁文件
+     sudo bash tcp-tune.sh uninstall --purge --yes
+
+================================================================================
+四、关键机制与使用说明
+================================================================================
+  • 非交互默认策略：`auto` / `quick --yes` / `setup --yes` 未填带宽时按物理网卡速率（<1000M）或默认
+    1000 Mbps；未填 RTT 时依次测移动→电信，若均不通则回退 150 ms 并告警。若显式指定 --rtt-line 或
+    --rtt-host，探测失败会直接终止，绝不静默猜测。
+  • TCP 缓冲与内存保护：单连接上限按 BDP × 场景倍率并向上取整到 1 MiB，同时受分段全局 tcp_mem 与
+    场景硬上限约束，确保单条全双工连接不会触发内存压力；初始缓冲按内存分档，TSQ（tcp_limit_output_bytes）
+    仅按本机瓶颈线速推算（128K-1MiB），避免本机队列缓冲膨胀。
+  • 实测核验建议：带宽请填可信链路瓶颈容量（参考同端点多流测速），RTT 尽量填真实业务路径延迟；
+    高 RTT 单流吞吐需两端配合（如 iperf3 -R 需同时核对客户端 tcp_rmem），切换算法后请新建连接测试。
+  • 事务与备份保障：每次应用均先快照原文件、实时 sysctl、qdisc、RPS、offload 与服务状态，
+    中途出错或中断自动回滚；重复 setup 会安全更新命令并保留完整备份链。
 EOF
 }
 
@@ -400,48 +509,100 @@ clamp() {
   printf '%s' "$n"
 }
 min() { local a b; a=$(norm_uint "$1"); b=$(norm_uint "$2"); (( a < b )) && printf '%s' "$a" || printf '%s' "$b"; }
+align_up() {
+  local value=$1 unit=$2
+  (( value <= 0 )) && { printf '0'; return 0; }
+  printf '%s' "$(( (value + unit - 1) / unit * unit ))"
+}
+align_down() {
+  local value=$1 unit=$2
+  (( value <= 0 )) && { printf '0'; return 0; }
+  printf '%s' "$(( value / unit * unit ))"
+}
 
-parse_args() {
-  ACTION="${1:-}"
-  DIAG_PORT=""
-  [[ $# -gt 0 ]] && shift
+option_takes_value() {
+  case "$1" in
+    --mbps|--bandwidth-mbps|--local-mbps|--server-mbps|--rtt-ms|--rtt-host|--rtt-line|--memory-mib|--profile|--mode|--qdisc|--cc|--role|--interface|--curve|--cake-rate-mbps|--shape|--retrans-policy|--fq-pie-flows|--rps|--test-port)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+detect_action_token() {
   while (($#)); do
     case "$1" in
-      --mbps|--bandwidth-mbps) [[ $# -ge 2 ]] || die "$1 缺少数值"; LOCAL_MBPS=$2; SERVER_MBPS=$2; shift 2 ;;
-      --local-mbps)      [[ $# -ge 2 ]] || die "$1 缺少数值"; LOCAL_MBPS=$2; shift 2 ;;
-      --server-mbps)     [[ $# -ge 2 ]] || die "$1 缺少数值"; SERVER_MBPS=$2; shift 2 ;;
-      --rtt-ms)          [[ $# -ge 2 ]] || die "$1 缺少数值"; RTT_MS=$2; shift 2 ;;
-      --rtt-host)        [[ $# -ge 2 ]] || die "$1 缺少 IP 或域名"; RTT_HOST=$2; shift 2 ;;
-      --rtt-line)        [[ $# -ge 2 ]] || die "$1 缺少线路名称"; RTT_LINE=$2; shift 2 ;;
-      --memory-mib)      [[ $# -ge 2 ]] || die "$1 缺少数值"; MEMORY_MIB=$2; shift 2 ;;
-      --profile)         [[ $# -ge 2 ]] || die "$1 缺少名称"; PROFILE=$2; TUNING_EXPLICIT=1; shift 2 ;;
-      --mode)            [[ $# -ge 2 ]] || die "$1 缺少模式"; [[ "$2" != custom ]] || die "mode 必须是 throughput、balanced、latency、cake 或 adaptive"; set_mode "$2"; TUNING_EXPLICIT=1; shift 2 ;;
-      --qdisc)           [[ $# -ge 2 ]] || die "$1 缺少名称"; QDISC_REQUEST=$2; honor_queue_choice; TUNING_EXPLICIT=1; shift 2 ;;
-      --cc)              [[ $# -ge 2 ]] || die "$1 缺少名称"; CC_REQUEST=$2; TUNING_EXPLICIT=1; shift 2 ;;
-      --role)            [[ $# -ge 2 ]] || die "$1 缺少名称"; ROLE=$2; shift 2 ;;
-      --interface)       [[ $# -ge 2 ]] || die "$1 缺少名称"; IFACE=$2; shift 2 ;;
-      --curve)           [[ $# -ge 2 ]] || die "$1 缺少数值"; CURVE=$2; shift 2 ;;
+      -h|--help|-V|--version) return 0 ;;
+      -*)
+        if option_takes_value "$1"; then
+          shift
+          (($#)) && shift || break
+        else
+          shift
+        fi
+        ;;
+      *)
+        printf '%s' "$1"
+        return 0
+        ;;
+    esac
+  done
+}
+
+is_interactive() {
+  [[ -t 0 ]] && (( ! ASSUME_YES && ! NON_INTERACTIVE ))
+}
+
+parse_args() {
+  ACTION=""
+  DIAG_PORT=""
+  AUTO_FLAG_SEEN=0
+  while (($#)); do
+    case "$1" in
+      --mbps|--bandwidth-mbps) [[ $# -ge 2 ]] || die "$1 缺少数值"; LOCAL_MBPS=$2; SERVER_MBPS=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --local-mbps)      [[ $# -ge 2 ]] || die "$1 缺少数值"; LOCAL_MBPS=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --server-mbps)     [[ $# -ge 2 ]] || die "$1 缺少数值"; SERVER_MBPS=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --rtt-ms)          [[ $# -ge 2 ]] || die "$1 缺少数值"; RTT_MS=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --rtt-host)        [[ $# -ge 2 ]] || die "$1 缺少 IP 或域名"; RTT_HOST=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --rtt-line)        [[ $# -ge 2 ]] || die "$1 缺少线路名称"; RTT_LINE=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --memory-mib)      [[ $# -ge 2 ]] || die "$1 缺少数值"; MEMORY_MIB=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --profile)         [[ $# -ge 2 ]] || die "$1 缺少名称"; PROFILE=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --mode)            [[ $# -ge 2 ]] || die "$1 缺少模式"; [[ "$2" != custom ]] || die "mode 必须是 throughput、balanced、latency、cake 或 adaptive"; set_mode "$2"; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --qdisc)           [[ $# -ge 2 ]] || die "$1 缺少名称"; QDISC_REQUEST=$2; honor_queue_choice; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --cc)              [[ $# -ge 2 ]] || die "$1 缺少名称"; CC_REQUEST=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --role)            [[ $# -ge 2 ]] || die "$1 缺少名称"; ROLE=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --interface)       [[ $# -ge 2 ]] || die "$1 缺少名称"; IFACE=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --curve)           [[ $# -ge 2 ]] || die "$1 缺少数值"; CURVE=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
       --cake-rate-mbps)
         [[ $# -ge 2 ]] || die "$1 缺少数值"
-        CAKE_RATE_MBPS=$2; SHAPE_REQUEST=$2; TUNING_EXPLICIT=1; shift 2 ;;
+        CAKE_RATE_MBPS=$2; SHAPE_REQUEST=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
       --shape)
         [[ $# -ge 2 ]] || die "$1 缺少数值"
-        SHAPE_REQUEST=$2; CAKE_RATE_MBPS=""; TUNING_EXPLICIT=1; shift 2 ;;
+        SHAPE_REQUEST=$2; CAKE_RATE_MBPS=""; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
       --adapt)
-        SHAPE_REQUEST=adapt; CAKE_RATE_MBPS=""; TUNING_EXPLICIT=1; shift ;;
-      --retrans-policy)  [[ $# -ge 2 ]] || die "$1 缺少策略名称"; RETRANS_POLICY=$2; TUNING_EXPLICIT=1; shift 2 ;;
-      --fq-pie-flows)    [[ $# -ge 2 ]] || die "$1 缺少数值"; FQ_PIE_FLOWS_REQUEST=$2; shift 2 ;;
-      --rps)             [[ $# -ge 2 ]] || die "$1 缺少模式"; TUNE_RPS=$2; shift 2 ;;
-      --nic-tune)        NIC_TUNE=1; shift ;;
+        SHAPE_REQUEST=adapt; CAKE_RATE_MBPS=""; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift ;;
+      --retrans-policy)  [[ $# -ge 2 ]] || die "$1 缺少策略名称"; RETRANS_POLICY=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --fq-pie-flows)    [[ $# -ge 2 ]] || die "$1 缺少数值"; FQ_PIE_FLOWS_REQUEST=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --rps)             [[ $# -ge 2 ]] || die "$1 缺少模式"; TUNE_RPS=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --nic-tune)        NIC_TUNE=1; AUTO_FLAG_SEEN=1; shift ;;
       --test-port)       [[ $# -ge 2 ]] || die "$1 缺少端口"; is_uint "$2" || die "--test-port 必须是 1-65535 的端口"; DIAG_PORT=$(norm_uint "$2"); (( DIAG_PORT <= 65535 )) || die "--test-port 必须是 1-65535 的端口"; shift 2 ;;
-      --resolve-conflicts) RESOLVE_CONFLICTS=1; shift ;;
-      --absorb-orphans)  ABSORB_ORPHANS=1; shift ;;
-      --yes|-y)          ASSUME_YES=1; shift ;;
-      --dry-run)         DRY_RUN=1; shift ;;
+      --resolve-conflicts) RESOLVE_CONFLICTS=1; AUTO_FLAG_SEEN=1; shift ;;
+      --absorb-orphans)  ABSORB_ORPHANS=1; AUTO_FLAG_SEEN=1; shift ;;
+      --remove-cli)      UNINSTALL_REMOVE_CLI=1; shift ;;
+      --purge)           UNINSTALL_PURGE=1; UNINSTALL_REMOVE_CLI=1; shift ;;
+      --yes|-y)          ASSUME_YES=1; AUTO_FLAG_SEEN=1; shift ;;
+      --non-interactive|--batch) NON_INTERACTIVE=1; ASSUME_YES=1; AUTO_FLAG_SEEN=1; shift ;;
+      --dry-run)         DRY_RUN=1; AUTO_FLAG_SEEN=1; shift ;;
       --verbose)         VERBOSE=1; shift ;;
       --no-color)        NO_COLOR=1; C_RESET=""; C_BOLD=""; C_CYAN=""; C_GREEN=""; C_YELLOW=""; C_RED=""; shift ;;
       -h|--help)         usage; exit 0 ;;
-      *) die "未知参数：$1" ;;
+      -*)                die "未知参数：$1（使用 --help 查看帮助）" ;;
+      *)
+        if [[ -z "$ACTION" ]]; then
+          ACTION=$1; shift
+        else
+          die "多余的位置参数：$1（当前操作：$ACTION；使用 --help 查看帮助）"
+        fi
+        ;;
     esac
   done
 }
@@ -633,16 +794,18 @@ normalize_curve() {
       frac=${CURVE#0.}
       (( 10#$frac >= 1 )) || die "curve 必须是 0.1-1.0（当前：$CURVE）"
       CURVE_STEP=$(( 10#$frac ))
+      CURVE_PCT=$(( CURVE_STEP * 10 ))
       ;;
     0.[0-9][0-9])
       frac=${CURVE#0.}
       hundredths=$(( 10#$frac ))
       (( hundredths >= 10 && hundredths <= 100 )) || die "curve 必须是 0.1-1.0（当前：$CURVE）"
+      CURVE_PCT=$hundredths
       CURVE_STEP=$(( (hundredths + 5) / 10 ))
       ;;
-    1|1.0|1.00) CURVE_STEP=10; CURVE="1.0" ;;
-    10)        CURVE_STEP=10; CURVE="1.0" ;;
-    [1-9])     CURVE_STEP=$(( 10#$CURVE )); CURVE="0.$CURVE" ;;
+    1|1.0|1.00) CURVE_STEP=10; CURVE_PCT=100; CURVE="1.0" ;;
+    10)        CURVE_STEP=10; CURVE_PCT=100; CURVE="1.0" ;;
+    [1-9])     CURVE_STEP=$(( 10#$CURVE )); CURVE_PCT=$(( CURVE_STEP * 10 )); CURVE="0.$CURVE" ;;
     *) die "curve 必须是 0.1-1.0（也兼容旧写法 1-10；支持两位小数如 0.75）" ;;
   esac
 }
@@ -660,7 +823,7 @@ detect_interface() {
   if [[ "$IFACE" == auto ]]; then
     command -v ip >/dev/null 2>&1 || die "自动检测网卡需要 iproute2"
     IFACE=$(detect_default_interface || true)
-    if [[ -z "$IFACE" && -t 0 ]] && (( ! ASSUME_YES )); then IFACE=$(prompt_interface); fi
+    if [[ -z "$IFACE" ]] && is_interactive; then IFACE=$(prompt_interface); fi
   fi
   [[ -n "$IFACE" && -d "$SYS_NET_DIR/$IFACE" ]] || die "无法找到出口网卡：${IFACE:-空}；可通过 --interface 显式指定"
   MTU=$(cat "$SYS_NET_DIR/$IFACE/mtu" 2>/dev/null || true)
@@ -826,6 +989,7 @@ choose_yes_no() {
 }
 
 wizard() {
+  is_interactive || die "wizard 为交互式向导；非交互一键优化请使用：auto 或 quick --yes（详见 --help）"
   require_root
   reset_session_defaults
   say "${C_BOLD}TCP 性能调优向导 v${VERSION}${C_RESET}"
@@ -912,6 +1076,7 @@ review_and_apply() {
 }
 
 switch_wizard() {
+  is_interactive || die "交互式模式切换需要终端；非交互切换请使用：switch --mode throughput --yes"
   require_root
   if ! load_link_settings; then info "没有可复用的链路参数，先完成首次向导"; wizard; return 0; fi
   load_tuning_settings
@@ -920,7 +1085,7 @@ switch_wizard() {
 }
 
 script_file() {
-  [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]] || die "请先将脚本下载为文件；通过 bash -s / 管道运行时不能安装命令"
+  [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]] || die "请先将脚本下载为文件再执行 install/setup；通过 bash -s / 管道一键优化请改用 auto 或 quick --yes"
   printf '%s' "$SCRIPT_SOURCE"
 }
 
@@ -950,30 +1115,53 @@ install_cli() {
   info "后续可用：sudo tcp-tune status；sudo tcp-tune switch --mode throughput --yes"
 }
 
+detect_default_bandwidth_mbps() {
+  local iface speed=""
+  iface=$IFACE
+  [[ "$iface" != auto ]] || iface=$(detect_default_interface || true)
+  if [[ -n "$iface" && -r "$SYS_NET_DIR/$iface/speed" ]]; then
+    speed=$(cat "$SYS_NET_DIR/$iface/speed" 2>/dev/null || true)
+  fi
+  # 虚拟网卡（virtio 等）常上报 -1 或 10000；仅当物理速率明确小于 1000 Mbps 时按实际速率封顶，否则采用保守默认 1000 Mbps。
+  if [[ "$speed" =~ ^[0-9]+$ ]] && (( 10#$speed >= 10 && 10#$speed < 1000 )); then
+    printf '%s' "$((10#$speed))"
+  else
+    printf '1000'
+  fi
+}
+
 quick_setup() {
   local bandwidth
   if [[ -z "$LOCAL_MBPS" && -z "$SERVER_MBPS" ]]; then
-    if [[ -t 0 ]] && (( ! ASSUME_YES )); then
+    if is_interactive && (( ! DRY_RUN )); then
       say "快速优化：填写实际瓶颈带宽；默认 BBR + FQ + 不整形。"
       bandwidth=$(prompt_uint "瓶颈带宽（Mbps，填实测容量）" 1000 1 100000)
       LOCAL_MBPS=$bandwidth; SERVER_MBPS=$bandwidth
     else
-      die "首次快速优化需要带宽：例如 $ACTION --mbps 1000 --rtt-line mobile --yes；切换已有设置请用 switch"
+      bandwidth=$(detect_default_bandwidth_mbps)
+      LOCAL_MBPS=$bandwidth; SERVER_MBPS=$bandwidth
+      info "非交互模式未指定带宽，采用默认值 ${bandwidth} Mbps（可用 --mbps N 指定实际瓶颈带宽）"
     fi
   fi
   [[ -n "$LOCAL_MBPS" && -n "$SERVER_MBPS" ]] || die "请用 --mbps N，或同时提供 --local-mbps N 与 --server-mbps N"
   if [[ -z "$RTT_MS" && -z "$RTT_HOST" ]]; then
-    if [[ -t 0 ]] && (( ! ASSUME_YES )); then
+    if is_interactive && (( ! DRY_RUN )); then
       choose_rtt || return 0
     else
-      RTT_LINE=mobile; RTT_HOST=$RTT_MOBILE_HOST
-      info "未指定 RTT，快速入口默认测试移动线路：$RTT_HOST"
+      info "非交互模式未指定 RTT，依次探测移动（$RTT_MOBILE_HOST）/ 电信（$RTT_TELECOM_HOST）线路..."
+      if measure_rtt "$RTT_MOBILE_HOST"; then
+        RTT_LINE=mobile
+      elif measure_rtt "$RTT_TELECOM_HOST"; then
+        RTT_LINE=telecom
+      else
+        RTT_MS=150; RTT_HOST=""; RTT_LINE=""; RTT_SOURCE="default"
+        warn "移动与电信 ICMP 测速均不可达，非交互模式回退采用默认 RTT 150 ms（建议后续用 --rtt-ms 实测值微调）"
+      fi
     fi
+  elif [[ -n "$RTT_HOST" && "$RTT_SOURCE" != ping ]]; then
+    measure_rtt "$RTT_HOST" || die "RTT 测试失败；可改用 --rtt-line telecom、--rtt-host 目标 或 --rtt-ms 实测值重试；未修改网络"
   fi
-  if [[ -n "$RTT_HOST" && "$RTT_SOURCE" != ping ]]; then
-    measure_rtt "$RTT_HOST" || die "RTT 测试失败；改用 --rtt-line telecom、--rtt-host 目标 或 --rtt-ms 实测值重试；未修改网络"
-  fi
-  if [[ -t 0 ]] && (( ! ASSUME_YES && ! TUNING_EXPLICIT )); then choose_mode; fi
+  if is_interactive && (( ! DRY_RUN && ! TUNING_EXPLICIT )); then choose_mode; fi
   prepare_plan
   preview_config
   if (( DRY_RUN )); then info "预览结束，未安装命令、未修改网络或配置"; return 0; fi
@@ -1011,7 +1199,7 @@ main_menu() {
       1) ACTION=wizard; wizard ;;
       2) ACTION=status; IFACE=auto; status ;;
       3) ACTION=restore; restore_latest ;;
-      4) ACTION=uninstall; uninstall_config ;;
+      4) ACTION=uninstall; IFACE=auto; UNINSTALL_REMOVE_CLI=0; UNINSTALL_PURGE=0; uninstall_config ;;
       5) usage ;;
       6) reset_session_defaults; if choose_rtt; then :; fi ;;
       7) ACTION=switch; switch_wizard ;;
@@ -1029,8 +1217,8 @@ main_menu() {
 
 confirm() {
   local prompt=$1 answer
-  ((ASSUME_YES)) && return 0
-  [[ -t 0 ]] || die "非交互执行需明确添加 --yes"
+  (( ASSUME_YES || NON_INTERACTIVE )) && return 0
+  [[ -t 0 ]] || die "非交互执行需明确添加 --yes 或 --non-interactive"
   read -r -p "$prompt [Y/n]: " answer || return 1
   answer=${answer#"${answer%%[![:space:]]*}"}
   answer=${answer%"${answer##*[![:space:]]}"}
@@ -1077,53 +1265,124 @@ select_qdisc() {
 }
 
 calculate() {
-  local bottleneck factor mem_cap profile_backlog shape_auto cpu_shape_cap
+  local bottleneck factor mem_cap profile_backlog profile_hard_cap socket_floor socket_min
+  local shape_auto cpu_shape_cap qdisc_mem_cap tsq_target tsq_min tsq_max
   # 向导/应用可能重复计算；不能残留上一次 adapt 模式。
   ADAPT=0
   bottleneck=$(min "$LOCAL_MBPS" "$SERVER_MBPS")
   BDP_BYTES=$((bottleneck * RTT_MS * 125))
 
+  # 按场景与 curve（CURVE_PCT=10..100）推导 BDP 倍率（百分比）：
+  # Linux 接收缓冲含约 50% sk_buff 开销，2×BDP 仅够 1×BDP 有效窗口；
+  # latency 保持紧凑（1.6×-2.5×），balanced 兼顾抖动（2.2×-4.0×），
+  # streaming/bulk 为高 BDP 与 BBR 预留充足自动调节上限（3.75×-6.5×）。
   case "$PROFILE" in
-    balanced)  factor=$((220 + CURVE_STEP * 18)); profile_backlog=8 ;;
-    streaming) factor=$((400 + CURVE_STEP * 20)); profile_backlog=12 ;;
-    latency)   factor=$((180 + CURVE_STEP * 12)); profile_backlog=6 ;;
-    bulk)      factor=$((350 + CURVE_STEP * 30)); profile_backlog=18 ;;
+    latency)
+      factor=$((150 + CURVE_PCT))
+      profile_backlog=6
+      profile_hard_cap=$((32 * 1048576))
+      socket_floor=$((1 * 1048576))
+      ;;
+    balanced)
+      factor=$((200 + CURVE_PCT * 2))
+      profile_backlog=8
+      profile_hard_cap=$((64 * 1048576))
+      socket_floor=$((2 * 1048576))
+      ;;
+    streaming)
+      factor=$((350 + CURVE_PCT * 5 / 2))
+      profile_backlog=12
+      profile_hard_cap=$((256 * 1048576))
+      socket_floor=$((4 * 1048576))
+      ;;
+    bulk)
+      factor=$((400 + CURVE_PCT * 5 / 2))
+      profile_backlog=18
+      profile_hard_cap=$((256 * 1048576))
+      socket_floor=$((4 * 1048576))
+      ;;
   esac
 
   BUFFER_TARGET_BYTES=$((BDP_BYTES * factor / 100))
-  BUFFER_BYTES=$BUFFER_TARGET_BYTES
+
   # ── 内存模型 ──────────────────────────────────────────────
-  # 全局 TCP 内存预算 = 内存的 1/8；tcp_mem 三级水位按内核同构关系推导：
-  #   low = max/2,  high = max*2/3,  max = 预算
-  # 单 socket 上限再收紧到 high 的 1/4。旧版只限了单 socket 却从不设 tcp_mem，
-  # 实测出现过 rmem_max 124MiB > 实测 tcp_mem high 116MiB 的矛盾。
-  TCP_MEM_MAX_BYTES=$((MEMORY_MIB * 1048576 / 8))
-  (( TCP_MEM_MAX_BYTES < 8 * 1048576 )) && TCP_MEM_MAX_BYTES=$((8 * 1048576))
-  TCP_MEM_HIGH_BYTES=$((TCP_MEM_MAX_BYTES * 2 / 3))
-  TCP_MEM_LOW_BYTES=$((TCP_MEM_MAX_BYTES / 2))
-  mem_cap=$((TCP_MEM_HIGH_BYTES / 4))
-  if [[ "$PROFILE" == streaming ]]; then
-    # 单流高 BDP 链路采用 RAM 的 1/4 作为 TCP 全局最高水位；socket 上限
-    # ≤压力水位的 1/3 且 ≤256MiB。两方向各达到上限时仍低于压力水位。
-    # 这是上限而非预分配；不能将此值当作实际 TCP 接收窗口。
-    TCP_MEM_MAX_BYTES=$((MEMORY_MIB * 1048576 / 4))
-    (( TCP_MEM_MAX_BYTES < 8 * 1048576 )) && TCP_MEM_MAX_BYTES=$((8 * 1048576))
-    TCP_MEM_HIGH_BYTES=$((TCP_MEM_MAX_BYTES * 3 / 4))
-    TCP_MEM_LOW_BYTES=$((TCP_MEM_MAX_BYTES / 2))
-    mem_cap=$(min "$((TCP_MEM_HIGH_BYTES / 3))" "$((256 * 1048576))")
+  # 全局 TCP 内存预算按内存容量分段单调递增并设上限，既避免小内存 VPS 出现
+  # rmem_max > tcp_mem high 的矛盾，也防止大内存主机过度预留或溢出 INT_MAX。
+  # 三级水位统一按 1/2 : 3/4 : 1（low : high : max）并按 1 MiB 对齐。
+  if [[ "$PROFILE" == streaming || "$PROFILE" == bulk ]]; then
+    if (( MEMORY_MIB <= 4096 )); then
+      TCP_MEM_MAX_BYTES=$((MEMORY_MIB * 1048576 / 4))
+    else
+      TCP_MEM_MAX_BYTES=$((1024 * 1048576 + (MEMORY_MIB - 4096) * 1048576 / 8))
+    fi
+    TCP_MEM_MAX_BYTES=$(clamp "$(align_down "$TCP_MEM_MAX_BYTES" 1048576)" "$((16 * 1048576))" "$((8192 * 1048576))")
+    TCP_MEM_HIGH_BYTES=$(align_down "$((TCP_MEM_MAX_BYTES * 3 / 4))" 1048576)
+    TCP_MEM_LOW_BYTES=$(align_down "$((TCP_MEM_MAX_BYTES / 2))" 1048576)
+    mem_cap=$(min "$((TCP_MEM_HIGH_BYTES / 3))" "$profile_hard_cap")
+  else
+    if (( MEMORY_MIB <= 4096 )); then
+      TCP_MEM_MAX_BYTES=$((MEMORY_MIB * 1048576 / 8))
+    else
+      TCP_MEM_MAX_BYTES=$((512 * 1048576 + (MEMORY_MIB - 4096) * 1048576 / 16))
+    fi
+    TCP_MEM_MAX_BYTES=$(clamp "$(align_down "$TCP_MEM_MAX_BYTES" 1048576)" "$((8 * 1048576))" "$((4096 * 1048576))")
+    TCP_MEM_HIGH_BYTES=$(align_down "$((TCP_MEM_MAX_BYTES * 3 / 4))" 1048576)
+    TCP_MEM_LOW_BYTES=$(align_down "$((TCP_MEM_MAX_BYTES / 2))" 1048576)
+    mem_cap=$(min "$((TCP_MEM_HIGH_BYTES / 4))" "$profile_hard_cap")
   fi
+  if (( mem_cap >= 1048576 )); then
+    mem_cap=$(align_down "$mem_cap" 1048576)
+  else
+    mem_cap=$(align_down "$mem_cap" 262144)
+    if (( mem_cap < 262144 )); then mem_cap=262144; fi
+  fi
+
   PAGE_SIZE=$(getconf PAGESIZE 2>/dev/null || say 4096)
   is_uint "$PAGE_SIZE" || PAGE_SIZE=4096
   TCP_MEM_PAGES="$((TCP_MEM_LOW_BYTES / PAGE_SIZE)) $((TCP_MEM_HIGH_BYTES / PAGE_SIZE)) $((TCP_MEM_MAX_BYTES / PAGE_SIZE))"
-  local socket_min
-  socket_min=$(min "$((4 * 1048576))" "$mem_cap")
-  BUFFER_BYTES=$(clamp "$BUFFER_BYTES" "$socket_min" "$mem_cap")
-  RECV_DEFAULT_BYTES=131072; SEND_DEFAULT_BYTES=16384
-  if [[ "$PROFILE" == streaming ]]; then
-    RECV_DEFAULT_BYTES=$(clamp "$((BUFFER_BYTES / 8))" 131072 1048576)
-    SEND_DEFAULT_BYTES=$(clamp "$((BUFFER_BYTES / 16))" 16384 262144)
+
+  # 单连接上限向上取整到 1 MiB（极小内存按 256 KiB），并约束在 [socket_min, mem_cap] 内。
+  socket_min=$(min "$socket_floor" "$mem_cap")
+  if (( mem_cap >= 1048576 )); then
+    BUFFER_BYTES=$(align_up "$BUFFER_TARGET_BYTES" 1048576)
+  else
+    BUFFER_BYTES=$(align_up "$BUFFER_TARGET_BYTES" 262144)
   fi
-  OPTMEM_MAX=$(clamp "$((BUFFER_BYTES / 8))" 131072 1048576)
+  BUFFER_BYTES=$(clamp "$BUFFER_BYTES" "$socket_min" "$mem_cap")
+
+  # 初始 TCP 缓冲（tcp_rmem/tcp_wmem 中间值）按内存与场景保守分档：
+  # 保留 tcp_moderate_rcvbuf=1 自动调节，避免小内存高并发代理因每连接初始值过大触发 tcp_mem 压力。
+  case "$PROFILE" in
+    latency)
+      RECV_DEFAULT_BYTES=131072
+      SEND_DEFAULT_BYTES=16384
+      ;;
+    balanced)
+      RECV_DEFAULT_BYTES=131072
+      SEND_DEFAULT_BYTES=32768
+      if (( MEMORY_MIB >= 4096 && BUFFER_BYTES >= 16 * 1048576 )); then
+        RECV_DEFAULT_BYTES=262144
+        SEND_DEFAULT_BYTES=65536
+      fi
+      ;;
+    streaming|bulk)
+      if (( MEMORY_MIB < 1024 )); then
+        RECV_DEFAULT_BYTES=131072
+        SEND_DEFAULT_BYTES=32768
+      elif (( MEMORY_MIB < 4096 )); then
+        RECV_DEFAULT_BYTES=262144
+        SEND_DEFAULT_BYTES=65536
+      else
+        RECV_DEFAULT_BYTES=524288
+        SEND_DEFAULT_BYTES=131072
+      fi
+      ;;
+  esac
+  RECV_DEFAULT_BYTES=$(align_down "$(clamp "$RECV_DEFAULT_BYTES" 131072 "$((BUFFER_BYTES / 4))")" 4096)
+  SEND_DEFAULT_BYTES=$(align_down "$(clamp "$SEND_DEFAULT_BYTES" 16384 "$((BUFFER_BYTES / 8))")" 4096)
+  if (( RECV_DEFAULT_BYTES < 4096 )); then RECV_DEFAULT_BYTES=4096; fi
+  if (( SEND_DEFAULT_BYTES < 4096 )); then SEND_DEFAULT_BYTES=4096; fi
+  OPTMEM_MAX=$(clamp "$(align_up "$((BUFFER_BYTES / 64))" 65536)" 65536 262144)
 
   BACKLOG=$((bottleneck * profile_backlog))
   local backlog_cap=65536
@@ -1145,8 +1404,9 @@ calculate() {
     FQ_PIE_FLOWS=$(clamp "$FQ_PIE_FLOWS_REQUEST" 256 65536)
   fi
   PIE_TARGET_MS=$(clamp "$((RTT_MS * (5 + CURVE_STEP) / 100))" 5 30)
-  QDISC_MEMORY=$((BUFFER_BYTES / 2))
-  QDISC_MEMORY=$(clamp "$QDISC_MEMORY" $((4 * 1024 * 1024)) "$(min "$((MEMORY_MIB * 1048576 / 16))" "$((128 * 1024 * 1024))")")
+  qdisc_mem_cap=$(min "$(align_down "$((MEMORY_MIB * 1048576 / 16))" 1048576)" "$((128 * 1048576))")
+  if (( qdisc_mem_cap < 4 * 1048576 )); then qdisc_mem_cap=$((4 * 1048576)); fi
+  QDISC_MEMORY=$(clamp "$(align_up "$((BUFFER_BYTES / 2))" 1048576)" "$((4 * 1048576))" "$qdisc_mem_cap")
   # ── 出口整形 ──────────────────────────────────────────────────
   # 只用 cake 整形：实测 Debian 6.1 内核上 `tc qdisc ... fq maxrate` 会被接受
   # 但完全不执行（配 650mbit 仍跑出 858 Mbps），不能作为整形手段。
@@ -1194,8 +1454,22 @@ calculate() {
   fi
   RPS_ENTRIES=$(clamp "$((CPU_COUNT * 8192))" 32768 262144)
   RPS_FLOW_PER_QUEUE=$((RPS_ENTRIES / RX_QUEUES))
-  TCP_LIMIT_OUTPUT_BYTES=$((BDP_BYTES * (5 + CURVE_STEP) / 100))
-  TCP_LIMIT_OUTPUT_BYTES=$(clamp "$TCP_LIMIT_OUTPUT_BYTES" 1048576 16777216)
+  # TSQ（TCP Small Queues）：限制单连接在本机 qdisc/网卡发送队列中的积压字节，
+  # 仅与本机瓶颈线速（约 1–2ms）相关，不随远端 RTT 放大，避免本机缓冲膨胀。
+  case "$PROFILE" in
+    latency)
+      tsq_target=$(align_up "$((bottleneck * 125))" 65536)
+      tsq_min=131072; tsq_max=262144 ;;
+    balanced)
+      tsq_target=$(align_up "$((bottleneck * 250))" 65536)
+      tsq_min=262144; tsq_max=524288 ;;
+    streaming|bulk)
+      tsq_target=$(align_up "$((bottleneck * 250))" 65536)
+      tsq_min=262144; tsq_max=1048576 ;;
+  esac
+  tsq_max=$(min "$tsq_max" "$((BUFFER_BYTES / 4))")
+  TCP_LIMIT_OUTPUT_BYTES=$(align_down "$(clamp "$tsq_target" "$tsq_min" "$tsq_max")" 4096)
+  if (( TCP_LIMIT_OUTPUT_BYTES < 131072 )); then TCP_LIMIT_OUTPUT_BYTES=131072; fi
   select_congestion_control
   select_qdisc
 }
@@ -1364,18 +1638,25 @@ preview_config() {
     say "  • RTT 来源：$(rtt_target_label)，平均 ${RTT_AVG_MS} ms，成功 ${RTT_RECEIVED}/5，丢包 ${RTT_LOSS_PCT}%"
   elif [[ "$RTT_SOURCE" == saved ]]; then
     say "  • RTT 来源：复用上次保存的 ${RTT_MS} ms"
+  elif [[ "$RTT_SOURCE" == default ]]; then
+    say "  • RTT 来源：非交互默认回退值 ${RTT_MS} ms（ICMP 不可达，可用 --rtt-ms 实测值微调）"
   else
     say "  • RTT 来源：手动输入（跳过 ICMP 测试）"
   fi
   say "  • 算法：$CC + $QDISC（$PROFILE，缓冲/队列倍率 $CURVE）"
   say "  • 整形：$shape_text"
-  say "  • 缓冲：单连接 $(human_bytes "$BUFFER_BYTES")；全局上限 $(human_bytes "$TCP_MEM_MAX_BYTES")"
-  if [[ "$PROFILE" == streaming ]]; then
-    say "  • 单流：保留缓冲自动调节；初始接收 $(human_bytes "$RECV_DEFAULT_BYTES") / 发送 $(human_bytes "$SEND_DEFAULT_BYTES")"
-    if (( BUFFER_BYTES < BUFFER_TARGET_BYTES )); then
-      warn "单连接缓冲受内存预算限制：目标 $(human_bytes "$BUFFER_TARGET_BYTES")，上限 $(human_bytes "$BUFFER_BYTES")；请用 diagnose 核验是否 rwnd/sndbuf 受限"
+  say "  • 缓冲：单连接上限 $(human_bytes "$BUFFER_BYTES")（初始接收 $(human_bytes "$RECV_DEFAULT_BYTES") / 发送 $(human_bytes "$SEND_DEFAULT_BYTES")，TSQ $(human_bytes "$TCP_LIMIT_OUTPUT_BYTES")）"
+  say "  • 全局 tcp_mem：低 $(human_bytes "$TCP_MEM_LOW_BYTES") / 压力 $(human_bytes "$TCP_MEM_HIGH_BYTES") / 上限 $(human_bytes "$TCP_MEM_MAX_BYTES")"
+  if (( BUFFER_BYTES < BUFFER_TARGET_BYTES && BDP_BYTES > 0 )); then
+    local actual_bdp_ratio
+    actual_bdp_ratio=$(LC_ALL=C awk -v buf="$BUFFER_BYTES" -v bdp="$BDP_BYTES" 'BEGIN{printf "%.1f", buf/bdp}')
+    warn "单连接缓冲受内存或场景上限约束：目标 $(human_bytes "$BUFFER_TARGET_BYTES")，实际 $(human_bytes "$BUFFER_BYTES")（约 ${actual_bdp_ratio}×BDP）；请用 diagnose 核验是否 rwnd/sndbuf 受限"
+    if (( BUFFER_BYTES < BDP_BYTES * 2 )); then
+      warn "当前单连接上限低于 2×BDP，高延迟单流可能无法跑满；请核对带宽/RTT 输入或服务器内存"
     fi
-    info "当前上限不等于实际 TCP 窗口；对端窗口、线路与 CPU 仍可能限制单线程速度"
+  fi
+  if [[ "$PROFILE" == streaming || "$PROFILE" == bulk ]]; then
+    info "缓冲上限为自动调节边界而非预分配内存；对端窗口、线路与 CPU 仍可能限制单线程速度"
   fi
   say "  • 设备：$IFACE，$CPU_COUNT 核 / ${MEMORY_MIB} MiB，RPS $rps_text"
   [[ "$QDISC" == fq_pie ]] && say "  • FQ-PIE：$FQ_PIE_FLOWS 个流"
@@ -1472,9 +1753,34 @@ scan_sysctl_files() {
   done
 }
 
+is_ascii_gt() {
+  local LC_ALL=C
+  [[ "$1" > "$2" ]]
+}
+
+# 判断系统目录中的 sysctl.d 文件是否已被更高优先级目录中的同名文件遮蔽
+shadowing_sysctl_file() {
+  local file=$1 base dir
+  base=$(basename "$file")
+  case "$file" in
+    /usr/lib/sysctl.d/*)
+      for dir in /etc/sysctl.d /run/sysctl.d /usr/local/lib/sysctl.d; do
+        if [[ -e "$dir/$base" || -L "$dir/$base" ]]; then printf '%s' "$dir/$base"; return 0; fi
+      done ;;
+    /usr/local/lib/sysctl.d/*)
+      for dir in /etc/sysctl.d /run/sysctl.d; do
+        if [[ -e "$dir/$base" || -L "$dir/$base" ]]; then printf '%s' "$dir/$base"; return 0; fi
+      done ;;
+    /run/sysctl.d/*)
+      if [[ -e "/etc/sysctl.d/$base" || -L "/etc/sysctl.d/$base" ]]; then printf '%s' "/etc/sysctl.d/$base"; return 0; fi ;;
+  esac
+  return 1
+}
+
 # 审计生效源：报告哪些文件存在却不会开机生效（含高风险键提醒）
 audit_sysctl_sources() {
-  local f n
+  local f n own_name
+  own_name=$(basename "$CONFIG_FILE")
   CARRY_FILES=()
   # 已存在的本工具配置：二次 apply 时必须把其中“非本工具管理”的键带下去，
   # 否则用不同参数再 apply 一次，上次 --absorb-orphans 继承来的键就丢了。
@@ -1497,8 +1803,66 @@ audit_sysctl_sources() {
   else
     ok "未发现“存在但不会生效”的 sysctl 文件"
   fi
+  if ((${#CONFLICTS[@]})); then
+    local entry cfile cbase after_own=0
+    local -A seen_cfiles=()
+    local cfiles=()
+    for entry in "${CONFLICTS[@]}"; do
+      cfile=${entry%%:*}
+      [[ -n "$cfile" && -z "${seen_cfiles[$cfile]:-}" ]] || continue
+      seen_cfiles["$cfile"]=1
+      cfiles+=("$cfile")
+      cbase=$(basename "$cfile")
+      if [[ "$cfile" != /etc/sysctl.conf ]] && is_ascii_gt "$cbase" "$own_name"; then after_own=1; fi
+    done
+    if (( ! RESOLVE_CONFLICTS )); then
+      warn "发现 ${#CONFLICTS[@]} 条冲突 TCP 参数，位于：$(join_by_space "${cfiles[@]}")"
+      if (( after_own )); then
+        warn "其中存在排序晚于 $own_name 的后置文件，重启后可能覆盖本工具配置；建议加 --resolve-conflicts 备份并接管"
+      else
+        warn "建议加 --resolve-conflicts 备份并接管这些旧配置文件"
+      fi
+    fi
+  fi
   if ((${#READONLY_CONFLICTS[@]})); then
-    warn "系统目录（/usr/lib、/run、/usr/local）中有 ${#READONLY_CONFLICTS[@]} 条同类键：不会删除包自带文件，请检查同名文件和按文件名排序的加载优先级"
+    local entry rfile rest rlineno rraw rkey rval rbase shadow
+    local ro_overridden=() ro_blocking=()
+    local -A seen_blocking_files=()
+    local blocking_bases=()
+    for entry in "${READONLY_CONFLICTS[@]}"; do
+      rfile=${entry%%:*}
+      rest=${entry#*:}
+      rlineno=${rest%%:*}
+      rraw=${rest#*:}
+      rkey=$(normalize_sysctl_key "${rraw%%=*}")
+      rval=${rraw#*=}
+      rval=${rval%%#*}
+      rval=${rval#"${rval%%[![:space:]]*}"}
+      rval=${rval%"${rval##*[![:space:]]}"}
+      rbase=$(basename "$rfile")
+      if shadow=$(shadowing_sysctl_file "$rfile"); then
+        ro_overridden+=("${rfile}:${rlineno}  ${rkey} = ${rval}  → 已被 ${shadow} 遮蔽（不生效，无需处理）")
+      elif [[ "$rbase" == "$own_name" ]]; then
+        ro_overridden+=("${rfile}:${rlineno}  ${rkey} = ${rval}  → 会被 /etc/sysctl.d/${own_name} 同名遮蔽（无需处理）")
+      elif is_ascii_gt "$rbase" "$own_name"; then
+        ro_blocking+=("${rfile}:${rlineno}  ${rkey} = ${rval}  → 排序晚于 ${own_name}，重启后会覆盖本工具配置！")
+        if [[ -z "${seen_blocking_files[$rbase]:-}" ]]; then
+          seen_blocking_files["$rbase"]=1
+          blocking_bases+=("$rbase")
+        fi
+      else
+        ro_overridden+=("${rfile}:${rlineno}  ${rkey} = ${rval}  → 会被 ${own_name} 覆盖（正常系统默认，无需处理）")
+      fi
+    done
+    if ((${#ro_overridden[@]})); then
+      info "系统目录中发现 ${#ro_overridden[@]} 条同类键（不删包文件，均会被 ${own_name} 覆盖或已遮蔽）："
+      for entry in "${ro_overridden[@]}"; do say "    - $entry"; done
+    fi
+    if ((${#ro_blocking[@]})); then
+      warn "系统目录中发现 ${#ro_blocking[@]} 条高优先级同类键（不会自动删包文件，重启后会覆盖 ${own_name}）："
+      for entry in "${ro_blocking[@]}"; do warn "    - $entry"; done
+      warn "  处理建议：若需屏蔽，可用同名空链接覆盖，例如：sudo ln -s /dev/null /etc/sysctl.d/${blocking_bases[0]}"
+    fi
   fi
 }
 
@@ -1622,6 +1986,124 @@ stop_managed_services() {
   systemctl stop "$ADAPT_SERVICE_NAME" "$QDISC_SERVICE_NAME" tcp-tune-runtime.service >/dev/null 2>&1 || true
 }
 
+stop_and_disable_managed_services() {
+  local unit link
+  if systemd_available; then
+    for unit in "${MANAGED_UNITS[@]}"; do
+      systemctl disable --now "$unit" >/dev/null 2>&1 || true
+      systemctl stop "$unit" >/dev/null 2>&1 || true
+    done
+  fi
+  # 删除可能残留的启用符号链接（例如旧版直接删 unit 文件后遗留的断链）。
+  for unit in "${MANAGED_UNITS[@]}"; do
+    for link in /etc/systemd/system/*.wants/"$unit" /etc/systemd/system/*.requires/"$unit" \
+      /run/systemd/system/*.wants/"$unit" /run/systemd/system/*.requires/"$unit"; do
+      [[ -L "$link" ]] && rm -f -- "$link" || true
+    done
+  done
+}
+
+is_managed_cli_file() {
+  [[ -f "$CLI_FILE" && ! -L "$CLI_FILE" ]] \
+    && grep -Fxq '# tcp-tune.sh - throughput-oriented Linux TCP/qdisc tuning assistant' "$CLI_FILE" 2>/dev/null
+}
+
+is_managed_sysctl_file() {
+  local file=$1
+  [[ -r "$file" ]] && grep -Eq '^# Managed by tcp-tune\.sh' "$file" 2>/dev/null
+}
+
+is_managed_path() {
+  local candidate=$1 path
+  while IFS= read -r path; do
+    [[ "$candidate" == "$path" ]] && return 0
+  done < <(managed_paths)
+  return 1
+}
+
+preserve_unmanaged_sysctl_keys() {
+  local src_file=$1 unmanaged retained_file
+  [[ -r "$src_file" ]] || return 0
+  unmanaged=$(unmanaged_keys_in "$src_file" || true)
+  [[ -n "$unmanaged" ]] || return 0
+  retained_file="/etc/sysctl.d/90-pre-tcp-tune-retained.conf"
+  if [[ -e "$retained_file" ]]; then
+    retained_file="/etc/sysctl.d/90-pre-tcp-tune-retained-$(date +%Y%m%d-%H%M%S).conf"
+  fi
+  {
+    printf '# Retained non-tcp-tune sysctl settings extracted during tcp-tune uninstall\n'
+    printf '# Source: %s\n' "$src_file"
+    printf '%s\n' "$unmanaged"
+  } | atomic_write "$retained_file" 0644
+  ok "已将原配置中的非调优参数保留到：$retained_file"
+}
+
+apply_sysctl_live_file() {
+  local live_file=$1 line key value failed=0
+  [[ -r "$live_file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*# || "$line" =~ ^[[:space:]]*$ ]] && continue
+    [[ "$line" == *=* ]] || continue
+    key=$(normalize_sysctl_key "${line%%=*}")
+    value=${line#*=}
+    value=${value//$'\t'/ }
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    [[ -n "$key" && -n "$value" ]] || continue
+    if command -v modprobe >/dev/null 2>&1; then
+      if [[ "$key" == net.ipv4.tcp_congestion_control && "$value" == bbr ]]; then
+        modprobe tcp_bbr 2>/dev/null || true
+      elif [[ "$key" == net.core.default_qdisc && "$value" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        modprobe "sch_${value}" 2>/dev/null || true
+      fi
+    fi
+    if ! sysctl -q -w "$key=$value" >/dev/null 2>&1; then
+      warn "无法恢复 sysctl：$key = $value"
+      failed=1
+    fi
+  done < "$live_file"
+  (( failed == 0 ))
+}
+
+# 沿 latest -> parent-backup 链回溯到 baseline，找出后续 --resolve-conflicts 删除但未在 baseline 记录的旧配置文件。
+collect_intermediate_removed_files() {
+  local baseline_dir=$1 current_dir hop=0 path
+  local -A baseline_paths=() seen_dirs=()
+  INTERMEDIATE_FILES=()
+  INTERMEDIATE_SOURCES=()
+  [[ -r "$baseline_dir/files.list" ]] || return 0
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    baseline_paths["$path"]=1
+  done < "$baseline_dir/files.list"
+  current_dir=$(validated_backup_pointer "$BACKUP_ROOT/latest" 2>/dev/null || true)
+  local -A earliest_src=()
+  while [[ -n "$current_dir" && "$current_dir" != "$baseline_dir" ]] && (( hop < 200 )); do
+    [[ -z "${seen_dirs[$current_dir]:-}" ]] || break
+    seen_dirs["$current_dir"]=1
+    hop=$((hop + 1))
+    if [[ -r "$current_dir/files.list" ]]; then
+      while IFS= read -r path; do
+        [[ "$path" == /* && "$path" != / && "$path" != *'/../'* ]] || continue
+        [[ -z "${baseline_paths[$path]:-}" ]] || continue
+        is_managed_path "$path" && continue
+        if [[ -e "$current_dir$path" || -L "$current_dir$path" ]]; then
+          earliest_src["$path"]=$current_dir
+        fi
+      done < "$current_dir/files.list"
+    fi
+    if [[ -r "$current_dir/parent-backup" ]]; then
+      current_dir=$(validated_backup_pointer "$current_dir/parent-backup" 2>/dev/null || true)
+    else
+      break
+    fi
+  done
+  for path in "${!earliest_src[@]}"; do
+    INTERMEDIATE_FILES+=("$path")
+    INTERMEDIATE_SOURCES+=("${earliest_src[$path]}")
+  done
+}
+
 capture_live_state() {
   local backup_dir=$1 key value path
   : > "$backup_dir/sysctl.live"
@@ -1663,20 +2145,38 @@ restore_offloads() {
 qdisc_restore_options() {
   # tc show 的元数据（refcnt 等）与展示后缀（limit 10240p、quantum 3028b、cake bandwidth unlimited）
   # 需要归一化为 tc replace 可接受的语法；只接收白名单参数，绝不 eval。
-  local kind=$1 text=$2 token value count i
+  local kind=$1 text=$2 token value count i vals_str
   local words=() result=()
   IFS=' ' read -r -a words <<< "$text"
   while ((${#words[@]})); do
     token=${words[0]}; words=("${words[@]:1}")
     if [[ "$kind" == cake && "$token" == flows ]]; then result+=(flows); continue; fi
+    # sch_fq 的默认 bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1 在 Linux 6.6+ 默认自带，
+    # 省略内核默认值可提升跨 iproute2 版本回放兼容性。
+    if [[ "$kind" == fq && "$token" == bands && "${words[0]:-}" == 3 && "${words[1]:-}" == priomap && ${#words[@]} -ge 18 ]]; then
+      vals_str=$(join_by_space "${words[@]:2:16}")
+      if [[ "$vals_str" == "1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1" ]]; then
+        words=("${words[@]:18}")
+        continue
+      fi
+    fi
     case "$token" in
       refcnt) ((${#words[@]})) || return 1; words=("${words[@]:1}") ;;
       priomap|weights)
         [[ "$token" != priomap ]] && count=3 || count=16
         ((${#words[@]} >= count)) || return 1
-        result+=("$token")
         for ((i=0; i<count; i++)); do
           [[ "${words[$i]}" =~ ^[0-9]+$ ]] || return 1
+        done
+        # Debian 13 (iproute2-6.15) 解析 fq weights W1 W2 W3 存在计数缺陷，
+        # 对内核默认权重 589824 196608 65536 直接省略，恢复后内核自动采用相同默认值。
+        if [[ "$kind" == fq && "$token" == weights \
+          && "${words[0]}" == 589824 && "${words[1]}" == 196608 && "${words[2]}" == 65536 ]]; then
+          words=("${words[@]:count}")
+          continue
+        fi
+        result+=("$token")
+        for ((i=0; i<count; i++)); do
           result+=("${words[$i]}")
         done
         words=("${words[@]:count}") ;;
@@ -1715,16 +2215,12 @@ qdisc_restore_options() {
   QDISC_RESTORE_ARGS=("$kind" "${result[@]}")
 }
 
-remember_live_qdisc() {
-  local backup_dir=$1 line kind handle placement location tail complete=1
-  local replay="$backup_dir/qdisc.restore.sh"
-  tc qdisc show dev "$IFACE" > "$backup_dir/qdisc.txt" || return 1
-  tc -j -d qdisc show dev "$IFACE" > "$backup_dir/qdisc.json" 2>/dev/null || true
-  tc class show dev "$IFACE" > "$backup_dir/classes.txt" 2>/dev/null || true
-  tc filter show dev "$IFACE" > "$backup_dir/filters.txt" 2>/dev/null || true
-  printf '%s\n' "$IFACE" > "$backup_dir/qdisc.iface"
+generate_qdisc_replay_script() {
+  local backup_dir=$1 iface=$2 replay=$3
+  local line kind handle placement location tail complete=1
+  [[ -r "$backup_dir/qdisc.txt" ]] || return 1
   printf '#!/bin/bash\nset -e\n' > "$replay"
-  printf 'tc qdisc del dev %q root 2>/dev/null || true\n' "$IFACE" >> "$replay"
+  printf 'tc qdisc del dev %q root 2>/dev/null || true\n' "$iface" >> "$replay"
   while IFS= read -r line; do
     [[ "$line" == qdisc* ]] || continue
     # 忽略 ingress/clsact；替换 root 不删除这些入口规则。
@@ -1737,7 +2233,7 @@ remember_live_qdisc() {
       complete=0; continue
     fi
     case "$kind" in
-      noqueue) printf 'tc qdisc del dev %q root 2>/dev/null || true\n' "$IFACE" >> "$replay"; continue ;;
+      noqueue) printf 'tc qdisc del dev %q root 2>/dev/null || true\n' "$iface" >> "$replay"; continue ;;
       mq)
         # 默认 mq 0: 会在 tc qdisc del root 后由内核自动重建并保留 :1/:2 子槽位；
         # 若手工 replace root mq 会分配新的非零句柄（如 8001:），导致后续 parent :1 失败。
@@ -1753,7 +2249,7 @@ remember_live_qdisc() {
         ;;
       *) complete=0; continue ;;
     esac
-    printf 'tc qdisc replace dev %q ' "$IFACE" >> "$replay"
+    printf 'tc qdisc replace dev %q ' "$iface" >> "$replay"
     if [[ "$location" == root ]]; then
       printf 'root ' >> "$replay"
       [[ "$handle" == 0: ]] || printf 'handle %q ' "$handle" >> "$replay"
@@ -1763,7 +2259,22 @@ remember_live_qdisc() {
     printf '%q ' "${QDISC_RESTORE_ARGS[@]}" >> "$replay"
     printf '\n' >> "$replay"
   done < "$backup_dir/qdisc.txt"
-  if grep -qE '^class (htb|hfsc|cbq|drr|qfq)' "$backup_dir/classes.txt" || [[ -s "$backup_dir/filters.txt" ]]; then complete=0; fi
+  if [[ -r "$backup_dir/classes.txt" ]] && grep -qE '^class (htb|hfsc|cbq|drr|qfq)' "$backup_dir/classes.txt"; then complete=0; fi
+  if [[ -s "$backup_dir/filters.txt" ]]; then complete=0; fi
+  (( complete == 1 ))
+}
+
+remember_live_qdisc() {
+  local backup_dir=$1 complete=1
+  local replay="$backup_dir/qdisc.restore.sh"
+  tc qdisc show dev "$IFACE" > "$backup_dir/qdisc.txt" || return 1
+  tc -j -d qdisc show dev "$IFACE" > "$backup_dir/qdisc.json" 2>/dev/null || true
+  tc class show dev "$IFACE" > "$backup_dir/classes.txt" 2>/dev/null || true
+  tc filter show dev "$IFACE" > "$backup_dir/filters.txt" 2>/dev/null || true
+  printf '%s\n' "$IFACE" > "$backup_dir/qdisc.iface"
+  if ! generate_qdisc_replay_script "$backup_dir" "$IFACE" "$replay"; then
+    complete=0
+  fi
   printf '%s\n' "$complete" > "$backup_dir/qdisc.complete"
   if (( complete == 0 )); then
     die "现有出口队列含无法完整回放的自定义参数/class/filter；原始信息已备份到 $backup_dir。请先由原管理工具移除该自定义树。CAKE 的内部 class 不受此限制"
@@ -1771,11 +2282,34 @@ remember_live_qdisc() {
 }
 
 restore_from() {
-  local backup_dir=$1 path value unit enabled active failed=0
-  stop_managed_services
+  local backup_dir=$1 mode=${2:-restore} path value unit enabled active failed=0
+  local i src_dir qdisc_iface=""
+  # 先停用并取消启用所有受管 systemd 单元，再删 unit 文件，避免残留断链。
+  stop_and_disable_managed_services
   [[ -r "$backup_dir/files.list" ]] || { warn "旧版本备份缺少完整清单，无法自动恢复；请使用原版本的 restore"; return 1; }
   while IFS= read -r path; do
     [[ "$path" == /* && "$path" != / && "$path" != *'/../'* ]] || { failed=1; continue; }
+    if [[ "$mode" == uninstall ]] && is_managed_path "$path"; then
+      if [[ "$path" == "$BACKUP_ROOT/latest" || "$path" == "$BACKUP_ROOT/baseline" ]]; then
+        continue
+      fi
+      # 卸载模式下绝不还原旧版本 tcp-tune 自身的单元、脚本或受管配置；
+      # 若基线中已存在非本工具创建的同名配置文件，则保留恢复；若为旧版 tcp-tune 配置，先提取其中的非调优键再清理。
+      if [[ "$path" == "$CONFIG_FILE" && ( -e "$backup_dir$path" || -L "$backup_dir$path" ) ]]; then
+        if is_managed_sysctl_file "$backup_dir$path"; then
+          warn "检测到基线中已包含旧版 tcp-tune 配置，卸载时不再还原该受管配置"
+          preserve_unmanaged_sysctl_keys "$backup_dir$path" || failed=1
+          rm -f -- "$path" || failed=1
+          continue
+        fi
+        mkdir -p "$(dirname "$path")" || { failed=1; continue; }
+        rm -f -- "$path" || { failed=1; continue; }
+        cp -a -- "$backup_dir$path" "$path" || failed=1
+      else
+        rm -f -- "$path" || failed=1
+      fi
+      continue
+    fi
     if [[ -e "$backup_dir$path" || -L "$backup_dir$path" ]]; then
       mkdir -p "$(dirname "$path")" || { failed=1; continue; }
       rm -f -- "$path" || { failed=1; continue; }
@@ -1784,8 +2318,55 @@ restore_from() {
       rm -f -- "$path" || failed=1
     fi
   done < "$backup_dir/files.list"
-  if [[ -r "$backup_dir/sysctl.live" ]]; then sysctl -p "$backup_dir/sysctl.live" >/dev/null || failed=1; fi
-  if [[ -r "$backup_dir/qdisc.restore.sh" ]]; then bash "$backup_dir/qdisc.restore.sh" || failed=1; fi
+
+  if [[ "$mode" == uninstall ]]; then
+    # 额外确保所有受管文件均已清除（兼容旧基线 files.list 缺少新路径的情况）。
+    for path in "$MODULE_FILE" "$LEGACY_RUNTIME_FILE" "$LEGACY_SERVICE_FILE" \
+      "$QDISC_RUNTIME_FILE" "$QDISC_SERVICE_FILE" "$ADAPT_RUNTIME_FILE" \
+      "$ADAPT_SERVICE_FILE" "$ADAPT_TIMER_FILE" "$ADAPT_STATE_FILE" "$INPUT_STATE_FILE"; do
+      rm -f -- "$path" || failed=1
+    done
+    # 恢复首次建基线之后在后续 apply 中被 --resolve-conflicts 删除的旧配置文件。
+    collect_intermediate_removed_files "$backup_dir"
+    for i in "${!INTERMEDIATE_FILES[@]}"; do
+      path=${INTERMEDIATE_FILES[$i]}
+      src_dir=${INTERMEDIATE_SOURCES[$i]}
+      if [[ ! -e "$path" && ! -L "$path" && ( -e "$src_dir$path" || -L "$src_dir$path" ) ]]; then
+        mkdir -p "$(dirname "$path")" || { failed=1; continue; }
+        if cp -a -- "$src_dir$path" "$path"; then
+          info "已恢复后续冲突清理移走的旧配置：$path"
+        else
+          warn "无法恢复后续冲突清理移走的旧配置：$path"
+          failed=1
+        fi
+      fi
+    done
+  fi
+
+  if [[ -r "$backup_dir/sysctl.live" ]]; then
+    apply_sysctl_live_file "$backup_dir/sysctl.live" || failed=1
+  fi
+  if [[ -r "$backup_dir/qdisc.restore.sh" || -r "$backup_dir/qdisc.txt" ]]; then
+    if [[ -r "$backup_dir/qdisc.iface" ]]; then qdisc_iface=$(<"$backup_dir/qdisc.iface"); fi
+    if [[ -n "$qdisc_iface" && ! -d "$SYS_NET_DIR/$qdisc_iface" ]]; then
+      warn "备份中的网卡 $qdisc_iface 当前不存在，已跳过队列恢复"
+    else
+      local replay_script="" replay_tmp=""
+      if [[ -n "$qdisc_iface" && -r "$backup_dir/qdisc.txt" ]]; then
+        replay_tmp=$(mktemp)
+        if generate_qdisc_replay_script "$backup_dir" "$qdisc_iface" "$replay_tmp"; then
+          replay_script=$replay_tmp
+        else
+          rm -f -- "$replay_tmp"; replay_tmp=""
+        fi
+      fi
+      [[ -n "$replay_script" || ! -r "$backup_dir/qdisc.restore.sh" ]] || replay_script="$backup_dir/qdisc.restore.sh"
+      if [[ -n "$replay_script" ]]; then
+        bash "$replay_script" || { warn "队列回放失败，请检查 $backup_dir/qdisc.restore.sh"; failed=1; }
+      fi
+      [[ -z "$replay_tmp" ]] || rm -f -- "$replay_tmp"
+    fi
+  fi
   if [[ -r "$backup_dir/rps.tsv" ]]; then
     while IFS=$'\t' read -r path value; do
       [[ -w "$path" ]] || continue
@@ -1795,17 +2376,23 @@ restore_from() {
   restore_offloads "$backup_dir" || failed=1
   if systemd_available; then
     systemctl daemon-reload || failed=1
-    while IFS=$'\t' read -r unit enabled active; do
-      case "$enabled" in
-        enabled) systemctl enable "$unit" >/dev/null 2>&1 || failed=1 ;;
-        enabled-runtime) systemctl enable --runtime "$unit" >/dev/null 2>&1 || failed=1 ;;
-        *) systemctl disable "$unit" >/dev/null 2>&1 || true ;;
-      esac
-      # qdisc 已由回放脚本恢复；只重新启动定时器，避免重置恢复的动态速率。
-      if [[ "$unit" == "$ADAPT_TIMER_NAME" && "$active" == active ]]; then
-        systemctl start "$unit" >/dev/null 2>&1 || failed=1
-      fi
-    done < "$backup_dir/services.tsv"
+    if [[ "$mode" == uninstall ]]; then
+      for unit in "${MANAGED_UNITS[@]}"; do
+        systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+      done
+    elif [[ -r "$backup_dir/services.tsv" ]]; then
+      while IFS=$'\t' read -r unit enabled active; do
+        case "$enabled" in
+          enabled) systemctl enable "$unit" >/dev/null 2>&1 || failed=1 ;;
+          enabled-runtime) systemctl enable --runtime "$unit" >/dev/null 2>&1 || failed=1 ;;
+          *) systemctl disable "$unit" >/dev/null 2>&1 || true ;;
+        esac
+        # qdisc 已由回放脚本恢复；只重新启动定时器，避免重置恢复的动态速率。
+        if [[ "$unit" == "$ADAPT_TIMER_NAME" && "$active" == active ]]; then
+          systemctl start "$unit" >/dev/null 2>&1 || failed=1
+        fi
+      done < "$backup_dir/services.tsv"
+    fi
   fi
   (( failed == 0 ))
 }
@@ -2362,19 +2949,428 @@ restore_latest() {
   ok "已恢复文件、内核参数、队列和原调速定时器：$backup_dir"
 }
 
+extract_iface_from_file() {
+  local file=$1 value
+  [[ -r "$file" ]] || return 0
+  value=$(sed -n 's/^IFACE=//p' "$file" 2>/dev/null | head -n1 || true)
+  if [[ "$value" == \"*\" && "$value" == *\" ]] || [[ "$value" == \'*\' && "$value" == *\' ]]; then
+    value=${value:1:${#value}-2}
+  fi
+  if [[ -n "$value" && "$value" != -* && "$value" =~ ^[a-zA-Z0-9_.:@-]+$ ]]; then
+    printf '%s' "$value"
+  fi
+}
+
+detect_uninstall_interfaces() {
+  local baseline_dir=${1:-} cand file existing
+  UNINSTALL_IFACES=()
+  add_uninstall_iface() {
+    local name=$1 item
+    [[ -n "$name" && "$name" != auto && "$name" != -* && "$name" =~ ^[a-zA-Z0-9_.:@-]+$ ]] || return 0
+    for item in "${UNINSTALL_IFACES[@]}"; do [[ "$item" != "$name" ]] || return 0; done
+    UNINSTALL_IFACES+=("$name")
+  }
+  if [[ "$IFACE" != auto ]]; then add_uninstall_iface "$IFACE"; fi
+  for file in "$INPUT_STATE_FILE" "$ADAPT_STATE_FILE" "$QDISC_RUNTIME_FILE" "$LEGACY_RUNTIME_FILE"; do
+    cand=$(extract_iface_from_file "$file")
+    if [[ -n "$cand" ]]; then add_uninstall_iface "$cand"; fi
+  done
+  if [[ -n "$baseline_dir" ]]; then
+    for file in "$baseline_dir/qdisc.iface" "$baseline_dir/offload.iface"; do
+      if [[ -r "$file" ]]; then
+        cand=$(<"$file")
+        add_uninstall_iface "$cand"
+      fi
+    done
+  fi
+  if ((${#UNINSTALL_IFACES[@]} == 0)); then
+    cand=$(detect_default_interface || true)
+    if [[ -n "$cand" ]]; then add_uninstall_iface "$cand"; fi
+  fi
+}
+
+inspect_uninstall_state() {
+  local path unit state link
+  UNINSTALL_BASELINE=""
+  UNINSTALL_FILES=()
+  UNINSTALL_UNITS=()
+  UNINSTALL_SYMLINKS=()
+  UNINSTALL_HAS_CLI=0
+  UNINSTALL_CLI_FOREIGN=0
+  UNINSTALL_HAS_BACKUPS=0
+  UNINSTALL_BACKUP_COUNT=0
+  UNINSTALL_BACKUP_UNREADABLE=0
+  UNINSTALL_UNMANAGED_COUNT=0
+
+  if [[ -d "$BACKUP_ROOT" ]]; then
+    UNINSTALL_HAS_BACKUPS=1
+    if [[ -r "$BACKUP_ROOT" && -x "$BACKUP_ROOT" ]]; then
+      UNINSTALL_BACKUP_COUNT=$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
+      UNINSTALL_BACKUP_COUNT=$(norm_uint "${UNINSTALL_BACKUP_COUNT//[[:space:]]/}")
+      if path=$(validated_backup_pointer "$BACKUP_ROOT/baseline" 2>/dev/null); then
+        if [[ -r "$path/files.list" ]]; then
+          UNINSTALL_BASELINE=$path
+        fi
+      fi
+    else
+      UNINSTALL_BACKUP_UNREADABLE=1
+    fi
+  fi
+
+  for path in "$CONFIG_FILE" "$MODULE_FILE" "$LEGACY_RUNTIME_FILE" "$LEGACY_SERVICE_FILE" \
+    "$QDISC_RUNTIME_FILE" "$QDISC_SERVICE_FILE" "$ADAPT_RUNTIME_FILE" "$ADAPT_SERVICE_FILE" \
+    "$ADAPT_TIMER_FILE" "$ADAPT_STATE_FILE" "$INPUT_STATE_FILE"; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      UNINSTALL_FILES+=("$path")
+    fi
+  done
+
+  if systemd_available; then
+    for unit in "${MANAGED_UNITS[@]}"; do
+      state=$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)
+      if [[ -n "$state" && "$state" != not-found ]]; then
+        UNINSTALL_UNITS+=("$unit")
+      else
+        state=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+        case "$state" in enabled|enabled-runtime|linked|linked-runtime) UNINSTALL_UNITS+=("$unit") ;; esac
+      fi
+    done
+  fi
+  for unit in "${MANAGED_UNITS[@]}"; do
+    for link in /etc/systemd/system/*.wants/"$unit" /etc/systemd/system/*.requires/"$unit" \
+      /run/systemd/system/*.wants/"$unit" /run/systemd/system/*.requires/"$unit"; do
+      [[ -L "$link" ]] && UNINSTALL_SYMLINKS+=("$link") || true
+    done
+  done
+
+  if is_managed_cli_file; then
+    UNINSTALL_HAS_CLI=1
+  elif [[ -e "$CLI_FILE" || -L "$CLI_FILE" ]]; then
+    UNINSTALL_CLI_FOREIGN=1
+  fi
+
+  if [[ -r "$CONFIG_FILE" ]] && is_managed_sysctl_file "$CONFIG_FILE"; then
+    local extra
+    extra=$(unmanaged_keys_in "$CONFIG_FILE" || true)
+    if [[ -n "$extra" ]]; then
+      UNINSTALL_UNMANAGED_COUNT=$(printf '%s\n' "$extra" | wc -l)
+      UNINSTALL_UNMANAGED_COUNT=$(norm_uint "${UNINSTALL_UNMANAGED_COUNT//[[:space:]]/}")
+    fi
+  fi
+
+  detect_uninstall_interfaces "$UNINSTALL_BASELINE"
+}
+
+join_by_space() { local IFS=' '; printf '%s' "$*"; }
+
+preview_uninstall_plan() {
+  local item
+  say
+  say "${C_BOLD}卸载计划${C_RESET}"
+  if (( UNINSTALL_BACKUP_UNREADABLE )); then
+    warn "当前权限无法读取 $BACKUP_ROOT（建议用 sudo 执行 --dry-run 获取完整基线信息）"
+  fi
+  if [[ -n "$UNINSTALL_BASELINE" ]]; then
+    say "  • 卸载方式：精确基线恢复（基线：$UNINSTALL_BASELINE）"
+    say "  • 网络恢复：恢复首次调优前的 sysctl、队列、RPS、offload 及原配置文件"
+  elif (( ${#UNINSTALL_FILES[@]} > 0 || ${#UNINSTALL_UNITS[@]} > 0 || ${#UNINSTALL_SYMLINKS[@]} > 0 )); then
+    say "  • 卸载方式：安全兜底清理（未找到有效首次基线）"
+    say "  • 网络处理：移除受管配置与服务、清除 CAKE/FQ 队列与 RPS，并重载剩余 sysctl"
+    if (( UNINSTALL_UNMANAGED_COUNT > 0 )); then
+      say "  • 键保留：$CONFIG_FILE 中有 ${UNINSTALL_UNMANAGED_COUNT} 条非调优参数，将转存至 /etc/sysctl.d/90-pre-tcp-tune-retained.conf"
+    fi
+  else
+    say "  • 网络配置：未检测到已安装的受管配置或服务，跳过网络还原"
+  fi
+  if (( ${#UNINSTALL_UNITS[@]} > 0 )); then
+    say "  • 停用服务：$(join_by_space "${UNINSTALL_UNITS[@]}")"
+  fi
+  if (( ${#UNINSTALL_FILES[@]} > 0 )); then
+    say "  • 清理文件（${#UNINSTALL_FILES[@]} 个）："
+    for item in "${UNINSTALL_FILES[@]}"; do say "    - $item"; done
+  fi
+  if (( ${#UNINSTALL_SYMLINKS[@]} > 0 )); then
+    say "  • 清理残留启用链接：${#UNINSTALL_SYMLINKS[@]} 个"
+  fi
+  if (( ${#UNINSTALL_IFACES[@]} > 0 )); then
+    say "  • 涉及网卡：$(join_by_space "${UNINSTALL_IFACES[@]}")"
+  fi
+  if (( UNINSTALL_REMOVE_CLI )); then
+    if (( UNINSTALL_HAS_CLI )); then
+      say "  • 命令文件：移除 $CLI_FILE"
+    elif (( UNINSTALL_CLI_FOREIGN )); then
+      warn "$CLI_FILE 不是本工具安装的常规文件，将跳过删除"
+    else
+      say "  • 命令文件：$CLI_FILE 未安装"
+    fi
+  else
+    if (( UNINSTALL_HAS_CLI )); then
+      say "  • 命令文件：保留 $CLI_FILE（加 --remove-cli 或 --purge 可同时移除）"
+    fi
+  fi
+  if (( UNINSTALL_PURGE )); then
+    if (( UNINSTALL_HAS_BACKUPS )); then
+      say "  • 历史备份：删除 $BACKUP_ROOT（当前 ${UNINSTALL_BACKUP_COUNT} 份快照）"
+    else
+      say "  • 历史备份：$BACKUP_ROOT 不存在"
+    fi
+  else
+    if (( UNINSTALL_HAS_BACKUPS )); then
+      say "  • 历史备份：保留 $BACKUP_ROOT（当前 ${UNINSTALL_BACKUP_COUNT} 份快照；加 --purge 可同时删除）"
+    fi
+  fi
+}
+
+fallback_uninstall() {
+  local failed=0 partial=0 snap_dir="" path iface listing root_kind classes filters queue
+  stop_and_disable_managed_services
+
+  # 非 purge 模式下，先将当前受管文件做一份安全快照，避免误删不可回溯。
+  if (( ! UNINSTALL_PURGE )) && (( ${#UNINSTALL_FILES[@]} > 0 )); then
+    install -d -m 0700 "$BACKUP_ROOT"
+    snap_dir=$(mktemp -d "$BACKUP_ROOT/uninstall-$(date +%Y%m%d-%H%M%S).XXXXXX")
+    for path in "${UNINSTALL_FILES[@]}"; do
+      backup_file "$path" "$snap_dir"
+    done
+    info "已备份待清理的受管文件到：$snap_dir"
+  fi
+
+  if [[ -r "$CONFIG_FILE" ]]; then
+    if is_managed_sysctl_file "$CONFIG_FILE"; then
+      preserve_unmanaged_sysctl_keys "$CONFIG_FILE" || failed=1
+      rm -f -- "$CONFIG_FILE" || failed=1
+    else
+      warn "$CONFIG_FILE 不含本工具标识，已跳过删除"
+      partial=1
+    fi
+  fi
+
+  for path in "$MODULE_FILE" "$LEGACY_RUNTIME_FILE" "$LEGACY_SERVICE_FILE" \
+    "$QDISC_RUNTIME_FILE" "$QDISC_SERVICE_FILE" "$ADAPT_RUNTIME_FILE" \
+    "$ADAPT_SERVICE_FILE" "$ADAPT_TIMER_FILE" "$ADAPT_STATE_FILE" "$INPUT_STATE_FILE"; do
+    [[ -e "$path" || -L "$path" ]] && { rm -f -- "$path" || failed=1; } || true
+  done
+
+  if systemd_available; then
+    systemctl daemon-reload >/dev/null 2>&1 || failed=1
+    local unit
+    for unit in "${MANAGED_UNITS[@]}"; do
+      systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+    done
+  fi
+
+  # 先恢复系统其余 sysctl 配置，确保 net.core.default_qdisc 不再停留在 cake，
+  # 随后执行 tc qdisc del root 时内核才会重建为正确的默认队列（而非再次建出 cake 0:）。
+  if command -v sysctl >/dev/null 2>&1; then
+    sysctl -q -w net.core.rps_sock_flow_entries=0 >/dev/null 2>&1 || true
+    sysctl --system >/dev/null 2>&1 || true
+    if [[ "$(sysctl -n net.core.default_qdisc 2>/dev/null || true)" == cake ]]; then
+      sysctl -q -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 \
+        || sysctl -q -w net.core.default_qdisc=fq >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if command -v tc >/dev/null 2>&1; then
+    for iface in "${UNINSTALL_IFACES[@]}"; do
+      [[ -d "$SYS_NET_DIR/$iface" ]] || { warn "网卡 $iface 不存在，跳过队列清理"; continue; }
+      listing=$(tc qdisc show dev "$iface" 2>/dev/null || true)
+      root_kind=$(awk '$4=="root" {print $2; exit}' <<< "$listing")
+      case "$root_kind" in
+        cake|fq|fq_pie)
+          classes=$(tc class show dev "$iface" 2>/dev/null || true)
+          filters=$(tc filter show dev "$iface" 2>/dev/null || true)
+          if grep -qE '^class (htb|hfsc|cbq|drr|qfq)' <<< "$classes" || [[ -n "$filters" ]]; then
+            warn "网卡 $iface 存在自定义 class/filter，跳过自动重置队列"
+            partial=1
+          elif tc qdisc del dev "$iface" root 2>/dev/null; then
+            ok "已清除 $iface 的 $root_kind 队列并恢复内核默认根队列"
+          else
+            warn "无法重置 $iface 的 $root_kind 队列，请手动检查 tc qdisc show dev $iface"
+            partial=1
+          fi
+          ;;
+        mq|fq_codel|pfifo_fast|noqueue|"") ;;
+        *)
+          warn "网卡 $iface 当前根队列为 $root_kind（非本工具受管类型），已保留"
+          ;;
+      esac
+    done
+  fi
+
+  for iface in "${UNINSTALL_IFACES[@]}"; do
+    [[ -d "$SYS_NET_DIR/$iface/queues" ]] || continue
+    for queue in "$SYS_NET_DIR/$iface/queues"/rx-*; do
+      [[ -d "$queue" ]] || continue
+      if [[ -w "$queue/rps_cpus" ]]; then printf '0' > "$queue/rps_cpus" 2>/dev/null || true; fi
+      if [[ -w "$queue/rps_flow_cnt" ]]; then printf '0' > "$queue/rps_flow_cnt" 2>/dev/null || true; fi
+    done
+  done
+  warn "因缺少首次基线，实时内存/TCP sysctl 无法逐项还原到调优前原值；未被其他 sysctl.d 覆盖的项将在重启后恢复内核默认"
+  (( failed == 0 ))
+}
+
+verify_uninstall_result() {
+  local remain=() path unit iface qline
+  for path in "$CONFIG_FILE" "$MODULE_FILE" "$LEGACY_RUNTIME_FILE" "$LEGACY_SERVICE_FILE" \
+    "$QDISC_RUNTIME_FILE" "$QDISC_SERVICE_FILE" "$ADAPT_RUNTIME_FILE" "$ADAPT_SERVICE_FILE" \
+    "$ADAPT_TIMER_FILE" "$ADAPT_STATE_FILE" "$INPUT_STATE_FILE"; do
+    [[ -e "$path" || -L "$path" ]] && remain+=("$path") || true
+  done
+  say
+  say "${C_BOLD}卸载后核验${C_RESET}"
+  if (( ${#remain[@]} == 0 )); then
+    ok "所有受管配置、运行脚本、状态文件与 systemd 单元已清理"
+  else
+    warn "仍有未清理文件：$(join_by_space "${remain[@]}")"
+  fi
+  if systemd_available; then
+    local active_units=()
+    for unit in "${MANAGED_UNITS[@]}"; do
+      if systemctl is-active "$unit" >/dev/null 2>&1 || systemctl is-enabled "$unit" >/dev/null 2>&1; then
+        active_units+=("$unit")
+      fi
+    done
+    if (( ${#active_units[@]} == 0 )); then
+      ok "所有受管 systemd 服务与定时器均已停用"
+    else
+      warn "仍有受管单元处于启用/活动状态：$(join_by_space "${active_units[@]}")"
+    fi
+  fi
+  printf '  %-16s %s + %s\n' "当前算法" \
+    "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || say unavailable)" \
+    "$(sysctl -n net.core.default_qdisc 2>/dev/null || say unavailable)"
+  printf '  %-16s %s\n' "tcp_rmem" "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null || say unavailable)"
+  printf '  %-16s %s\n' "tcp_wmem" "$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null || say unavailable)"
+  if command -v tc >/dev/null 2>&1 && (( ${#UNINSTALL_IFACES[@]} > 0 )); then
+    iface=${UNINSTALL_IFACES[0]}
+    if [[ -d "$SYS_NET_DIR/$iface" ]]; then
+      qline=$(tc qdisc show dev "$iface" 2>/dev/null | awk '$0 ~ / root / {print; exit}')
+      if [[ -n "$qline" ]]; then printf '  %-16s %s\n' "$iface 根队列" "$qline"; fi
+    fi
+  fi
+}
+
 uninstall_config() {
-  require_root
-  local backup_dir
-  backup_dir=$(validated_backup_pointer "$BACKUP_ROOT/baseline") || die "缺少首次调优基线；为避免伪恢复，请先 restore 最近备份或用旧版卸载"
-  confirm "卸载并恢复首次使用本版本之前的设置？备份会保留。" || { info "已取消"; return 0; }
+  [[ "$IFACE" == auto || ( "$IFACE" != -* && "$IFACE" =~ ^[a-zA-Z0-9_.:@-]+$ ) ]] || die "网卡名称含有非法字符"
+  if (( ! DRY_RUN )); then require_root; fi
+  inspect_uninstall_state
+
+  local has_net_state=0
+  if [[ -n "$UNINSTALL_BASELINE" ]] || (( ${#UNINSTALL_FILES[@]} > 0 || ${#UNINSTALL_UNITS[@]} > 0 || ${#UNINSTALL_SYMLINKS[@]} > 0 )); then
+    has_net_state=1
+  fi
+  if (( ! has_net_state && ! UNINSTALL_HAS_CLI && ! UNINSTALL_HAS_BACKUPS )); then
+    info "未检测到已安装的 tcp-tune 配置、服务、命令或备份，无需卸载"
+    return 0
+  fi
+
+  preview_uninstall_plan
+  if (( DRY_RUN )); then
+    info "卸载预览结束，未作任何修改"
+    return 0
+  fi
+
+  # 交互模式下且用户未显式通过 --remove-cli/--purge/--yes 指定范围时，提供分层卸载选择。
+  if is_interactive && (( ! UNINSTALL_REMOVE_CLI && ! UNINSTALL_PURGE )); then
+    local mode_choice
+    if (( has_net_state )); then
+      choose_option mode_choice "请选择卸载范围" 1 \
+        'standard|标准卸载：恢复/清理网络设置与服务（保留 tcp-tune 命令与备份）' \
+        'cli|卸载并移除 tcp-tune 命令（保留备份）' \
+        'purge|彻底卸载：恢复/清理网络设置，并删除 tcp-tune 命令与所有备份' \
+        'cancel|取消卸载'
+    else
+      choose_option mode_choice "未发现活动调优配置，请选择要清理的残留项" 1 \
+        'cli|仅移除 tcp-tune 命令（保留备份）' \
+        'purge|同时移除 tcp-tune 命令与所有备份' \
+        'cancel|取消'
+    fi
+    case "$mode_choice" in
+      standard) ;;
+      cli) UNINSTALL_REMOVE_CLI=1 ;;
+      purge) UNINSTALL_PURGE=1; UNINSTALL_REMOVE_CLI=1 ;;
+      cancel) info "已取消"; return 0 ;;
+    esac
+  else
+    if (( ! has_net_state && ! UNINSTALL_REMOVE_CLI && ! UNINSTALL_PURGE )); then
+      info "未发现活动调优配置或服务；如需移除命令或备份请使用 --remove-cli 或 --purge"
+      return 0
+    fi
+    local confirm_msg="确认执行卸载？"
+    if (( UNINSTALL_PURGE )); then
+      confirm_msg="确认彻底卸载并删除 tcp-tune 命令与所有历史备份？"
+    elif (( UNINSTALL_REMOVE_CLI )); then
+      confirm_msg="确认卸载并同时移除 tcp-tune 命令（保留历史备份）？"
+    elif [[ -n "$UNINSTALL_BASELINE" ]]; then
+      confirm_msg="确认卸载并恢复首次调优之前的设置（保留命令与备份）？"
+    else
+      confirm_msg="缺少首次基线，确认执行安全兜底卸载（清除受管配置/服务/队列）？"
+    fi
+    confirm "$confirm_msg" || { info "已取消"; return 0; }
+  fi
+
+  local expected_baseline=$UNINSTALL_BASELINE
   acquire_mutation_lock
-  local locked_backup_dir
-  locked_backup_dir=$(validated_backup_pointer "$BACKUP_ROOT/baseline") || die "等待确认期间基线已改变，请重新执行 uninstall"
-  [[ "$locked_backup_dir" == "$backup_dir" ]] || die "等待确认期间基线已改变，请重新执行 uninstall"
-  if ! restore_from "$backup_dir"; then exec 9>&-; die "部分卸载恢复失败，请检查 $backup_dir"; fi
-  rm -f "$BACKUP_ROOT/latest" "$BACKUP_ROOT/baseline"
+  # 在锁内重新检查，避免确认期间状态变化。
+  inspect_uninstall_state
+  if [[ -n "$expected_baseline" && "$UNINSTALL_BASELINE" != "$expected_baseline" ]]; then
+    exec 9>&-
+    die "等待确认期间基线已改变，请重新执行 uninstall"
+  fi
+
+  local failed=0
+  if [[ -n "$UNINSTALL_BASELINE" ]]; then
+    if ! restore_from "$UNINSTALL_BASELINE" uninstall; then
+      failed=1
+    fi
+  elif (( ${#UNINSTALL_FILES[@]} > 0 || ${#UNINSTALL_UNITS[@]} > 0 || ${#UNINSTALL_SYMLINKS[@]} > 0 )); then
+    if ! fallback_uninstall; then
+      failed=1
+    fi
+  fi
+
+  # 清理已变空的状态目录。
+  [[ -d "$ADAPT_STATE_DIR" ]] && rmdir "$ADAPT_STATE_DIR" 2>/dev/null || true
+
+  if (( failed )); then
+    exec 9>&-
+    die "部分卸载操作未完全成功（基线与备份已保留以便排查或重试）；请查看上方提示"
+  fi
+  rm -f -- "$BACKUP_ROOT/latest" "$BACKUP_ROOT/baseline"
+
+  if (( UNINSTALL_REMOVE_CLI )); then
+    if is_managed_cli_file; then
+      rm -f -- "$CLI_FILE"
+      ok "已移除命令：$CLI_FILE"
+    elif [[ -e "$CLI_FILE" || -L "$CLI_FILE" ]]; then
+      warn "$CLI_FILE 不是本工具安装的常规文件，已跳过删除"
+    fi
+  fi
+
+  if (( UNINSTALL_PURGE )); then
+    if [[ -d "$BACKUP_ROOT" ]]; then
+      if [[ -n "$BACKUP_ROOT" && "$BACKUP_ROOT" != / && "$BACKUP_ROOT" != /var && "$BACKUP_ROOT" != /var/backups ]]; then
+        rm -rf -- "$BACKUP_ROOT"
+        ok "已删除所有历史备份：$BACKUP_ROOT"
+      else
+        warn "备份目录路径异常，已跳过删除：$BACKUP_ROOT"
+      fi
+    fi
+  fi
+
   exec 9>&-
-  ok "已恢复首次调优之前的设置；备份仍保留在 $BACKUP_ROOT"
+  if (( UNINSTALL_PURGE )); then
+    rm -f -- "$MUTATION_LOCK_FILE" 2>/dev/null || true
+  fi
+
+  verify_uninstall_result
+  if (( UNINSTALL_PURGE )); then
+    ok "彻底卸载完成"
+  elif [[ -n "$UNINSTALL_BASELINE" ]]; then
+    ok "已恢复首次调优之前的设置；备份仍保留在 $BACKUP_ROOT"
+  else
+    ok "卸载清理完成"
+  fi
 }
 
 summarize_tcp_windows() {
@@ -2485,6 +3481,8 @@ status() {
   printf '  %-18s %s\n' "默认 qdisc" "$(sysctl -n net.core.default_qdisc 2>/dev/null || say unavailable)"
   printf '  %-18s %s\n' "rmem_max" "$(sysctl -n net.core.rmem_max 2>/dev/null || say unavailable)"
   printf '  %-18s %s\n' "wmem_max" "$(sysctl -n net.core.wmem_max 2>/dev/null || say unavailable)"
+  printf '  %-18s %s\n' "tcp_rmem" "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null || say unavailable)"
+  printf '  %-18s %s\n' "tcp_wmem" "$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null || say unavailable)"
   printf '  %-18s %s\n' "tcp_mem(页)" "$(sysctl -n net.ipv4.tcp_mem 2>/dev/null || say unavailable)"
 
   local status_iface=$IFACE
@@ -2575,27 +3573,48 @@ status() {
 }
 
 main() {
-  local arg
+  local arg action_hint
   for arg in "$@"; do
     case "$arg" in
       -h|--help) usage; return 0 ;;
       -V|--version) show_version; return 0 ;;
     esac
   done
-  if [[ "${1:-}" == version ]]; then show_version; return 0; fi
-  if [[ "${1:-}" == switch ]]; then
-    load_link_settings || die "switch 需要先完成一次 apply/wizard，以保存链路参数"
+  action_hint=$(detect_action_token "$@")
+  if [[ "$action_hint" == version ]]; then show_version; return 0; fi
+  if [[ "$action_hint" == help ]]; then usage; return 0; fi
+  if [[ "$action_hint" == switch ]]; then
+    load_link_settings || die "switch 需要先完成一次 apply/quick/setup/wizard，以保存链路参数"
     load_tuning_settings
     for arg in "$@"; do
       case "$arg" in --rtt-ms|--rtt-host|--rtt-line) RTT_MS=""; RTT_SOURCE=manual; break ;; esac
     done
   fi
   parse_args "$@"
+  if [[ "$ACTION" == auto ]]; then
+    ACTION=quick
+    ASSUME_YES=1
+    NON_INTERACTIVE=1
+  fi
+  if [[ -z "$ACTION" ]]; then
+    if (( UNINSTALL_REMOVE_CLI || UNINSTALL_PURGE )); then
+      die "--remove-cli / --purge 需搭配 uninstall 使用（例如：sudo bash tcp-tune.sh uninstall --purge --yes）"
+    fi
+    if [[ -n "$DIAG_PORT" ]]; then
+      die "--test-port 需搭配 diagnose 使用（例如：bash tcp-tune.sh diagnose --test-port 5858）"
+    fi
+    if (( AUTO_FLAG_SEEN )); then
+      ACTION=quick
+    fi
+  fi
   if [[ -n "$DIAG_PORT" ]]; then
     [[ "$ACTION" == diagnose ]] || die "--test-port 仅用于 diagnose"
   fi
+  if (( UNINSTALL_REMOVE_CLI || UNINSTALL_PURGE )); then
+    [[ "$ACTION" == uninstall ]] || die "--remove-cli / --purge 仅用于 uninstall"
+  fi
   if (( DRY_RUN )); then
-    case "$ACTION" in preview|apply|switch|quick|setup|install|wizard) ;; *) die "--dry-run 仅用于方案预览或安装预览" ;; esac
+    case "$ACTION" in preview|apply|switch|quick|setup|install|wizard|uninstall) ;; *) die "--dry-run 仅用于方案预览、安装预览或卸载预览" ;; esac
   fi
   resolve_rtt_args
   require_linux
@@ -2610,7 +3629,7 @@ main() {
       [[ -z "$RTT_MS" ]] || die "rtt 操作用于测量延迟，请使用 --rtt-line 或 --rtt-host"
       if [[ -n "$RTT_HOST" ]]; then
         measure_rtt "$RTT_HOST" || die "RTT 测试失败；可以更换线路/目标，或在 preview/apply 中使用 --rtt-ms"
-      elif [[ -t 0 ]]; then
+      elif is_interactive; then
         choose_rtt || return 0
       else
         die "非交互 RTT 测试需要 --rtt-line mobile|telecom 或 --rtt-host IP或域名"
@@ -2618,13 +3637,13 @@ main() {
       say "$RTT_MS"
       ;;
     preview|apply|switch)
-      [[ -n "$LOCAL_MBPS" && -n "$SERVER_MBPS" ]] || die "preview/apply 需要 --local-mbps 和 --server-mbps；或使用 wizard"
+      [[ -n "$LOCAL_MBPS" && -n "$SERVER_MBPS" ]] || die "preview/apply 需要 --mbps N（或同时提供 --local-mbps 和 --server-mbps）；一键优化请使用 auto 或 quick --yes"
       if [[ -n "$RTT_HOST" ]]; then
         measure_rtt "$RTT_HOST" || die "RTT 测试失败；请更换目标或使用 --rtt-ms 手动设置"
-      elif [[ -z "$RTT_MS" && -t 0 ]]; then
+      elif [[ -z "$RTT_MS" ]] && is_interactive; then
         choose_rtt || return 0
       fi
-      [[ -n "$RTT_MS" ]] || die "preview/apply 需要 RTT 参数（--rtt-ms、--rtt-host 或 --rtt-line）；交互终端可直接选择"
+      [[ -n "$RTT_MS" ]] || die "preview/apply 需要 RTT 参数（--rtt-ms、--rtt-host 或 --rtt-line）；一键自动测速请使用 auto 或 quick --yes"
       prepare_plan
       preview_config
       if [[ "$ACTION" == apply || "$ACTION" == switch ]]; then
@@ -2636,7 +3655,7 @@ main() {
     diagnose) diagnose ;;
     restore) restore_latest ;;
     uninstall) uninstall_config ;;
-    "") if [[ -t 0 ]]; then main_menu; else usage; fi ;;
+    "") if is_interactive; then main_menu; else usage; fi ;;
     help|-h|--help) usage ;;
     *) die "未知操作：$ACTION（使用 --help 查看帮助）" ;;
   esac
