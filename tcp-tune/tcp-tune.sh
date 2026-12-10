@@ -957,15 +957,34 @@ choose_shape() {
   fi
 }
 
+choose_max_buffer() {
+  local val
+  val=$(prompt_uint "单连接最大缓冲上限（MiB，0=按场景与内存自动封顶）" "${MAX_BUFFER_MIB:-0}" 0 256) || return 1
+  if [[ "$val" == 0 ]]; then
+    MAX_BUFFER_MIB=""
+    info "单连接最大缓冲上限已恢复为自动计算"
+  else
+    MAX_BUFFER_MIB=$val
+    info "单连接最大缓冲上限已设为 ${MAX_BUFFER_MIB} MiB"
+  fi
+}
+
 choose_tuning() {
-  local choice
+  local choice cap_label
   while true; do
-    say "当前选择：${CC_REQUEST} + ${QDISC_REQUEST}，整形 ${SHAPE_REQUEST}"
+    cap_label=${MAX_BUFFER_MIB:+${MAX_BUFFER_MIB} MiB}
+    cap_label=${cap_label:-自动}
+    say "当前选择：${CC_REQUEST} + ${QDISC_REQUEST}，整形 ${SHAPE_REQUEST}，缓冲上限 ${cap_label}"
     choose_option choice "单独调整（其他选择保留）" 1 \
-      'queue|队列算法' 'cc|拥塞控制算法' 'shape|整形 / 自适应' 'back|返回方案预览' \
+      'queue|队列算法' 'cc|拥塞控制算法' 'shape|整形 / 自适应' \
+      'bufcap|单连接最大缓冲上限（MiB）' 'back|返回方案预览' \
       'policy|自适应重传策略'
     case "$choice" in
-      queue) choose_queue ;; cc) choose_cc ;; shape) choose_shape ;; back) return 0 ;;
+      queue) choose_queue ;;
+      cc) choose_cc ;;
+      shape) choose_shape ;;
+      bufcap) choose_max_buffer ;;
+      back) return 0 ;;
       policy) choose_option RETRANS_POLICY "重传策略（仅自适应整形生效）" "$(option_index "$RETRANS_POLICY" throughput balanced)" \
         'throughput|吞吐优先：允许少量重传，恢复更快' 'balanced|均衡：对持续重传更敏感' ;;
     esac
@@ -1039,6 +1058,7 @@ wizard() {
   choose_cc
   choose_shape
   CURVE=$(prompt_curve)
+  choose_max_buffer
   IFACE=$(prompt_default "出口网卡（auto=自动）" "auto")
   choose_option TUNE_RPS "多核网络处理 RPS/RFS（systemd 环境支持开机重放）" 1 \
     'auto|单 RX 队列且多核时自动开启（推荐）' \
@@ -1080,7 +1100,7 @@ review_and_apply() {
       'mode|更换调优模式' \
       'link|修改带宽或 RTT' \
       'back|返回 / 取消' \
-      'tuning|单独调整队列 / 拥塞控制 / 整形'
+      'tuning|单独调整队列 / 拥塞控制 / 整形 / 缓冲上限'
     case "$choice" in
       apply)
         if (( DRY_RUN )); then info "预览结束，未作修改"; return 0; fi
@@ -1214,7 +1234,7 @@ main_menu() {
     say '  6) 单独测试 RTT（选择线路）'
     say '  7) 切换调优模式'
     say '  8) 快速优化（推荐：带宽、RTT、模式）'
-    say '  9) 单独调整队列 / 拥塞控制 / 整形'
+    say '  9) 单独调整队列 / 拥塞控制 / 整形 / 缓冲上限'
     say '  0) 退出'
     read -r -p '请选择 [8]: ' choice || return 0
     choice=${choice#"${choice%%[![:space:]]*}"}
