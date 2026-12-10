@@ -2,6 +2,14 @@
 # tcp-tune.sh - throughput-oriented Linux TCP/qdisc tuning assistant
 # License: MIT
 #
+# v3.6.5:
+# · 收紧 TCP 缓冲窗口上限，抑制跨境/限速（Policer）线路上的 BBR 突发超发与高重传：
+#   - 大幅下调各场景 BDP 倍率并区分接收/发送上限（发送端无 50% skb 折算且直接决定本机突发注入量）：
+#     streaming 默认由 5.5×BDP（≤256MiB）收紧为 接收 2.2×BDP（≤64MiB）/ 发送 1.7×BDP（≤48MiB）；
+#     balanced 收紧至 ≤32MiB，latency 收紧至 ≤16MiB，bulk 收紧至 ≤96MiB/64MiB。
+#   - 新增按内存容量分档的单连接上限（≤512M:16/12MiB、1G:32/24MiB、2G:48/36MiB、4G:64/48MiB、8G+:96/64MiB），并适度收紧全局 tcp_mem 占用。
+#   - 新增 `--max-buffer-mib N`（或 `auto`），支持在重度限速/丢包线路上显式手动封顶单连接缓冲（如 24 或 32 MiB）。
+#   - 收紧 `sch_fq` 初始突发量子（`initial_quantum` 由 24×MTU 降至 10~13×MTU）与单流包队列上限，减少新流起速突发丢包；非交互零参数 `auto` 默认带宽由 1000 Mbps 下调至更稳健的 500 Mbps。
 # v3.6.4:
 # · 优化 TCP 缓存参数数值模型：
 #   - 为所有场景（含 bulk/balanced/latency）引入明确单连接硬上限与分档全局 tcp_mem 预算，避免大内存主机溢出或过度占用。
@@ -62,7 +70,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="3.6.4"
+VERSION="3.6.5"
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 CLI_FILE="/usr/local/sbin/tcp-tune"
 CONFIG_FILE="/etc/sysctl.d/99-tcp-tune.conf"
@@ -112,6 +120,7 @@ RTT_RECEIVED=""
 RTT_LOSS_PCT=""
 RTT_SOURCE="manual"
 MEMORY_MIB=""
+MAX_BUFFER_MIB=""
 PROFILE="streaming"
 CURVE="0.8"
 CURVE_STEP=8
@@ -235,6 +244,7 @@ reset_session_defaults() {
   RTT_MS=""; RTT_HOST=""; RTT_LINE=""; RTT_SOURCE="manual"
   RTT_AVG_MS=""; RTT_JITTER_MS=""; RTT_RECEIVED=""; RTT_LOSS_PCT=""
   MEMORY_MIB=$(detect_memory_mib)
+  MAX_BUFFER_MIB=""
   CURVE="0.8"; CURVE_STEP=8; CURVE_PCT=80
   ROLE="host"; IFACE="auto"
   TUNE_RPS="auto"; NIC_TUNE=0
@@ -281,7 +291,7 @@ load_tuning_settings() {
       QDISC) QDISC_REQUEST=$value ;;
       CC) CC_REQUEST=$value ;;
       SHAPE) SHAPE_REQUEST=$value ;;
-      PROFILE|CAKE_RATE_MBPS|FQ_PIE_FLOWS_REQUEST|RETRANS_POLICY) printf -v "$key" '%s' "$value" ;;
+      PROFILE|CAKE_RATE_MBPS|FQ_PIE_FLOWS_REQUEST|RETRANS_POLICY|MAX_BUFFER_MIB) printf -v "$key" '%s' "$value" ;;
     esac
   done < "$INPUT_STATE_FILE"
   [[ "$PROFILE" != single ]] || PROFILE=streaming
@@ -296,7 +306,7 @@ save_link_settings() {
     done
     printf 'MODE=%s\nQDISC=%s\nCC=%s\nSHAPE=%s\n' "$mode_label" "$QDISC" "$CC" "$SHAPE_REQUEST"
     printf 'PROFILE=%s\nCAKE_RATE_MBPS=%s\nFQ_PIE_FLOWS_REQUEST=%s\n' "$PROFILE" "$CAKE_RATE_MBPS" "$FQ_PIE_FLOWS_REQUEST"
-    printf 'RETRANS_POLICY=%s\n' "$RETRANS_POLICY"
+    printf 'RETRANS_POLICY=%s\nMAX_BUFFER_MIB=%s\n' "$RETRANS_POLICY" "$MAX_BUFFER_MIB"
   } | atomic_write "$INPUT_STATE_FILE" 0644
 }
 
@@ -348,20 +358,22 @@ usage() {
     --rtt-host HOST          ping 指定 IP/域名 5 次，平均 RTT 向上取整到 10 ms
                              （--rtt-ms / --rtt-line / --rtt-host 三选一）
     --memory-mib N           用于计算缓冲与 tcp_mem 的内存容量（MiB）；默认自动检测 MemTotal
+    --max-buffer-mib N       手动限制单连接最大缓冲上限（1-256 MiB，或 auto 恢复按场景自动封顶）；
+                             跨境限速/重传偏高线路可显式收紧（如 --max-buffer-mib 24 或 32）
     --interface NAME         指定出口网卡；默认 auto（自动检测默认路由出口网卡）
 
   【调优模式与算法】
     --mode NAME              一键预设模式（后面单独指定的 --qdisc/--cc/--shape 会覆盖预设）：
-                               throughput（默认）: BBR + FQ + 不整形 + streaming 单流缓冲优化
+                               throughput（默认）: BBR + FQ + 不整形 + streaming 克制型单流缓冲
                                balanced          : BBR + FQ-PIE + 不整形 + 综合均衡缓冲
                                latency           : BBR + FQ-PIE + 不整形 + 紧凑低延迟缓冲
                                cake              : BBR + CAKE 固定整形（按瓶颈带宽限速）
                                adaptive          : BBR + CAKE 自适应整形（按重传率自动调速，需 systemd）
-    --profile NAME           缓冲与队列场景策略：
-                               streaming（默认） : 代理/视频/高延迟单流吞吐（3.75×-6.0× BDP，上限 ≤256 MiB）
-                               balanced          : 综合业务均衡（2.2×-4.0× BDP，上限 ≤64 MiB）
-                               latency           : 游戏/实时交互低延迟（1.6×-2.5× BDP，上限 ≤32 MiB）
-                               bulk              : 大文件/多连接批量传输（4.25×-6.5× BDP，上限 ≤256 MiB）
+    --profile NAME           缓冲与队列场景策略（接收/发送分离封顶，抑制 BBR 突发超发重传）：
+                               streaming（默认） : 代理/视频/跨境单流（接收 ≤2.4×BDP 且 ≤64MiB，发送 ≤1.85×BDP 且 ≤48MiB）
+                               balanced          : 综合业务均衡（接收 ≤2.05×BDP，收/发均 ≤32MiB）
+                               latency           : 游戏/实时交互低延迟（接收 ≤1.7×BDP，收/发均 ≤16MiB）
+                               bulk              : 大文件/多连接批量传输（接收 ≤96MiB，发送 ≤64MiB）
     --cc NAME                拥塞控制算法：bbr（默认，不支持则报错）| cubic | auto（优先 BBR，否则降级 Cubic）
     --qdisc NAME             队列调度算法：fq（默认，配合 BBR pacing）| fq_pie | cake | auto
     --curve N                缓冲/队列激进倍率（0.1-1.0，支持两位小数如 0.75；默认 0.8，不改 BBR 增益）
@@ -403,7 +415,7 @@ usage() {
 ================================================================================
   1. 非交互一键优化（零配置，最省心）
      # 本地脚本零参数一键优化：自动检测内存/网卡，默认 BBR+FQ+streaming，
-     # 带宽默认按网卡速率或 1000 Mbps，RTT 自动探测移动→电信（ICMP 不通回退 150 ms）
+     # 带宽默认按网卡速率（<500M）或 500 Mbps，RTT 自动探测移动→电信（ICMP 不通回退 150 ms）
      sudo bash tcp-tune.sh auto
 
      # 效果相同，通过省略子命令直接传 --yes 触发一键优化
@@ -416,8 +428,12 @@ usage() {
   2. 生产服务器推荐：指定真实带宽/RTT + 清理冲突 + 安装 tcp-tune 命令
      # 先下载脚本，再一次完成优化并安装 /usr/local/sbin/tcp-tune 命令（推荐）
      curl -fsSLO https://raw.githubusercontent.com/poiiwe/shells/main/tcp-tune/tcp-tune.sh
-     sudo bash tcp-tune.sh setup --mbps 1000 --rtt-ms 180 \
+     sudo bash tcp-tune.sh setup --mbps 1000 --rtt-ms 160 \
        --resolve-conflicts --absorb-orphans --nic-tune --yes
+
+     # 端口限速（Policer）较严或重传偏高的跨境 VPS，可显式限制单连接最大缓冲为 24 或 32 MiB
+     sudo bash tcp-tune.sh setup --mbps 500 --rtt-ms 160 --max-buffer-mib 24 \
+       --resolve-conflicts --nic-tune --yes
 
      # 兼容不确定是否支持 BBR 的多机批量部署（无 BBR 时自动降级 Cubic，无彩色输出）
      sudo bash tcp-tune.sh auto --mbps 500 --rtt-ms 160 --cc auto --resolve-conflicts --no-color
@@ -472,12 +488,12 @@ usage() {
 ================================================================================
 四、关键机制与使用说明
 ================================================================================
-  • 非交互默认策略：`auto` / `quick --yes` / `setup --yes` 未填带宽时按物理网卡速率（<1000M）或默认
-    1000 Mbps；未填 RTT 时依次测移动→电信，若均不通则回退 150 ms 并告警。若显式指定 --rtt-line 或
-    --rtt-host，探测失败会直接终止，绝不静默猜测。
-  • TCP 缓冲与内存保护：单连接上限按 BDP × 场景倍率并向上取整到 1 MiB，同时受分段全局 tcp_mem 与
-    场景硬上限约束，确保单条全双工连接不会触发内存压力；初始缓冲按内存分档，TSQ（tcp_limit_output_bytes）
-    仅按本机瓶颈线速推算（128K-1MiB），避免本机队列缓冲膨胀。
+  • 非交互默认策略：`auto` / `quick --yes` / `setup --yes` 未填带宽时按物理网卡速率（<500M）或默认
+    500 Mbps（避免未知跨境 VPS 按 1G 虚高估算导致缓冲过大）；未填 RTT 时依次测移动→电信，若均不通则
+    回退 150 ms 并告警。若显式指定 --rtt-line 或 --rtt-host，探测失败会直接终止，绝不静默猜测。
+  • TCP 缓冲与抗重传保护：接收与发送上限分离计算（发送侧略严于接收侧，默认 streaming 约 2.2×/1.7× BDP，
+    封顶 64/48 MiB 并受内存分档约束），防止在 DMIT 等端口限速（Policer）线路上因窗口过大引发 BBR 突发丢包
+    与高重传；仍偏高时可用 --max-buffer-mib 24（或 32）进一步收紧，或填客户端实际可用下载带宽。
   • 实测核验建议：带宽请填可信链路瓶颈容量（参考同端点多流测速），RTT 尽量填真实业务路径延迟；
     高 RTT 单流吞吐需两端配合（如 iperf3 -R 需同时核对客户端 tcp_rmem），切换算法后请新建连接测试。
   • 事务与备份保障：每次应用均先快照原文件、实时 sysctl、qdisc、RPS、offload 与服务状态，
@@ -522,7 +538,7 @@ align_down() {
 
 option_takes_value() {
   case "$1" in
-    --mbps|--bandwidth-mbps|--local-mbps|--server-mbps|--rtt-ms|--rtt-host|--rtt-line|--memory-mib|--profile|--mode|--qdisc|--cc|--role|--interface|--curve|--cake-rate-mbps|--shape|--retrans-policy|--fq-pie-flows|--rps|--test-port)
+    --mbps|--bandwidth-mbps|--local-mbps|--server-mbps|--rtt-ms|--rtt-host|--rtt-line|--memory-mib|--max-buffer-mib|--profile|--mode|--qdisc|--cc|--role|--interface|--curve|--cake-rate-mbps|--shape|--retrans-policy|--fq-pie-flows|--rps|--test-port)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -565,6 +581,7 @@ parse_args() {
       --rtt-host)        [[ $# -ge 2 ]] || die "$1 缺少 IP 或域名"; RTT_HOST=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
       --rtt-line)        [[ $# -ge 2 ]] || die "$1 缺少线路名称"; RTT_LINE=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
       --memory-mib)      [[ $# -ge 2 ]] || die "$1 缺少数值"; MEMORY_MIB=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --max-buffer-mib)  [[ $# -ge 2 ]] || die "$1 缺少数值"; MAX_BUFFER_MIB=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
       --profile)         [[ $# -ge 2 ]] || die "$1 缺少名称"; PROFILE=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
       --mode)            [[ $# -ge 2 ]] || die "$1 缺少模式"; [[ "$2" != custom ]] || die "mode 必须是 throughput、balanced、latency、cake 或 adaptive"; set_mode "$2"; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
       --qdisc)           [[ $# -ge 2 ]] || die "$1 缺少名称"; QDISC_REQUEST=$2; honor_queue_choice; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
@@ -753,6 +770,13 @@ validate_inputs() {
   ((SERVER_MBPS <= 100000)) || die "服务器带宽不能超过 100000 Mbps"
   ((RTT_MS <= 10000)) || die "RTT 不能超过 10000 ms"
   ((MEMORY_MIB >= 64 && MEMORY_MIB <= 1048576)) || die "内存范围必须是 64-1048576 MiB"
+  if [[ "$MAX_BUFFER_MIB" == auto || "$MAX_BUFFER_MIB" == 0 ]]; then
+    MAX_BUFFER_MIB=""
+  elif [[ -n "$MAX_BUFFER_MIB" ]]; then
+    is_uint "$MAX_BUFFER_MIB" || die "--max-buffer-mib 必须是 auto 或 1-256 的正整数（当前：$MAX_BUFFER_MIB）"
+    MAX_BUFFER_MIB=$(norm_uint "$MAX_BUFFER_MIB")
+    (( MAX_BUFFER_MIB >= 1 && MAX_BUFFER_MIB <= 256 )) || die "--max-buffer-mib 范围是 1-256（MiB）"
+  fi
   [[ "$NIC_TUNE" == 0 || "$NIC_TUNE" == 1 ]] || die "NIC_TUNE 必须是 0 或 1"
   normalize_curve
   [[ "$PROFILE" != single ]] || PROFILE=streaming
@@ -1122,11 +1146,12 @@ detect_default_bandwidth_mbps() {
   if [[ -n "$iface" && -r "$SYS_NET_DIR/$iface/speed" ]]; then
     speed=$(cat "$SYS_NET_DIR/$iface/speed" 2>/dev/null || true)
   fi
-  # 虚拟网卡（virtio 等）常上报 -1 或 10000；仅当物理速率明确小于 1000 Mbps 时按实际速率封顶，否则采用保守默认 1000 Mbps。
-  if [[ "$speed" =~ ^[0-9]+$ ]] && (( 10#$speed >= 10 && 10#$speed < 1000 )); then
+  # 虚拟网卡（virtio 等）常上报 -1 或 10000，而跨境 VPS 实际单流/家用宽带瓶颈多在 300-500 Mbps；
+  # 零参数自动模式下按 <500 Mbps 的真实物理速率或保守默认 500 Mbps 估算，避免缓冲过大引发突发高重传。
+  if [[ "$speed" =~ ^[0-9]+$ ]] && (( 10#$speed >= 10 && 10#$speed < 500 )); then
     printf '%s' "$((10#$speed))"
   else
-    printf '1000'
+    printf '500'
   fi
 }
 
@@ -1265,93 +1290,130 @@ select_qdisc() {
 }
 
 calculate() {
-  local bottleneck factor mem_cap profile_backlog profile_hard_cap socket_floor socket_min
-  local shape_auto cpu_shape_cap qdisc_mem_cap tsq_target tsq_min tsq_max
+  local bottleneck recv_factor send_factor profile_backlog socket_floor
+  local profile_recv_cap profile_send_cap tier_recv_cap tier_send_cap recv_mem_cap send_mem_cap
+  local recv_min send_min user_cap_bytes shape_auto cpu_shape_cap qdisc_mem_cap tsq_target tsq_min tsq_max
   # 向导/应用可能重复计算；不能残留上一次 adapt 模式。
   ADAPT=0
   bottleneck=$(min "$LOCAL_MBPS" "$SERVER_MBPS")
   BDP_BYTES=$((bottleneck * RTT_MS * 125))
 
-  # 按场景与 curve（CURVE_PCT=10..100）推导 BDP 倍率（百分比）：
-  # Linux 接收缓冲含约 50% sk_buff 开销，2×BDP 仅够 1×BDP 有效窗口；
-  # latency 保持紧凑（1.6×-2.5×），balanced 兼顾抖动（2.2×-4.0×），
-  # streaming/bulk 为高 BDP 与 BBR 预留充足自动调节上限（3.75×-6.5×）。
+  # 按场景与 curve（CURVE_PCT=10..100，默认 80）分别推导接收与发送 BDP 倍率（百分比）：
+  # 现代内核（Linux 6.6+ 动态比例 ~75%，旧内核 50%）下 2.0×~2.4×BDP 的 tcp_rmem 已足够支撑满速窗口；
+  # 发送侧 sk_sndbuf 无 50% 折算且直接控制本机向限速端口（如 DMIT/运营商 Policer）的突发注入上限，
+  # 将发送缓冲控制在 ~1.5×-1.85×BDP 可有效抑制 BBRv1 Startup / extra_acked 超发引起的高重传风暴。
   case "$PROFILE" in
     latency)
-      factor=$((150 + CURVE_PCT))
+      recv_factor=$((120 + CURVE_PCT / 2))
+      send_factor=$((100 + CURVE_PCT / 2))
       profile_backlog=6
-      profile_hard_cap=$((32 * 1048576))
+      profile_recv_cap=$((16 * 1048576))
+      profile_send_cap=$((16 * 1048576))
       socket_floor=$((1 * 1048576))
       ;;
     balanced)
-      factor=$((200 + CURVE_PCT * 2))
+      recv_factor=$((130 + CURVE_PCT * 3 / 4))
+      send_factor=$((110 + CURVE_PCT / 2))
       profile_backlog=8
-      profile_hard_cap=$((64 * 1048576))
+      profile_recv_cap=$((32 * 1048576))
+      profile_send_cap=$((32 * 1048576))
       socket_floor=$((2 * 1048576))
       ;;
     streaming)
-      factor=$((350 + CURVE_PCT * 5 / 2))
+      recv_factor=$((140 + CURVE_PCT))
+      send_factor=$((110 + CURVE_PCT * 3 / 4))
       profile_backlog=12
-      profile_hard_cap=$((256 * 1048576))
+      profile_recv_cap=$((64 * 1048576))
+      profile_send_cap=$((48 * 1048576))
       socket_floor=$((4 * 1048576))
       ;;
     bulk)
-      factor=$((400 + CURVE_PCT * 5 / 2))
+      recv_factor=$((160 + CURVE_PCT * 5 / 4))
+      send_factor=$((125 + CURVE_PCT))
       profile_backlog=18
-      profile_hard_cap=$((256 * 1048576))
+      profile_recv_cap=$((96 * 1048576))
+      profile_send_cap=$((64 * 1048576))
       socket_floor=$((4 * 1048576))
       ;;
   esac
 
-  BUFFER_TARGET_BYTES=$((BDP_BYTES * factor / 100))
+  RECV_TARGET_BYTES=$((BDP_BYTES * recv_factor / 100))
+  SEND_TARGET_BYTES=$((BDP_BYTES * send_factor / 100))
+  BUFFER_TARGET_BYTES=$RECV_TARGET_BYTES
 
-  # ── 内存模型 ──────────────────────────────────────────────
-  # 全局 TCP 内存预算按内存容量分段单调递增并设上限，既避免小内存 VPS 出现
-  # rmem_max > tcp_mem high 的矛盾，也防止大内存主机过度预留或溢出 INT_MAX。
-  # 三级水位统一按 1/2 : 3/4 : 1（low : high : max）并按 1 MiB 对齐。
+  # ── 内存分档与全局 tcp_mem 模型 ───────────────────────────────
+  if (( MEMORY_MIB < 768 )); then
+    tier_recv_cap=$((16 * 1048576)); tier_send_cap=$((12 * 1048576))
+  elif (( MEMORY_MIB < 1536 )); then
+    tier_recv_cap=$((32 * 1048576)); tier_send_cap=$((24 * 1048576))
+  elif (( MEMORY_MIB < 3072 )); then
+    tier_recv_cap=$((48 * 1048576)); tier_send_cap=$((36 * 1048576))
+  elif (( MEMORY_MIB < 6144 )); then
+    tier_recv_cap=$((64 * 1048576)); tier_send_cap=$((48 * 1048576))
+  else
+    tier_recv_cap=$((96 * 1048576)); tier_send_cap=$((64 * 1048576))
+  fi
+
   if [[ "$PROFILE" == streaming || "$PROFILE" == bulk ]]; then
     if (( MEMORY_MIB <= 4096 )); then
-      TCP_MEM_MAX_BYTES=$((MEMORY_MIB * 1048576 / 4))
+      TCP_MEM_MAX_BYTES=$((MEMORY_MIB * 1048576 * 3 / 16))
     else
-      TCP_MEM_MAX_BYTES=$((1024 * 1048576 + (MEMORY_MIB - 4096) * 1048576 / 8))
+      TCP_MEM_MAX_BYTES=$((768 * 1048576 + (MEMORY_MIB - 4096) * 1048576 / 12))
     fi
-    TCP_MEM_MAX_BYTES=$(clamp "$(align_down "$TCP_MEM_MAX_BYTES" 1048576)" "$((16 * 1048576))" "$((8192 * 1048576))")
+    TCP_MEM_MAX_BYTES=$(clamp "$(align_down "$TCP_MEM_MAX_BYTES" 1048576)" "$((12 * 1048576))" "$((4096 * 1048576))")
     TCP_MEM_HIGH_BYTES=$(align_down "$((TCP_MEM_MAX_BYTES * 3 / 4))" 1048576)
     TCP_MEM_LOW_BYTES=$(align_down "$((TCP_MEM_MAX_BYTES / 2))" 1048576)
-    mem_cap=$(min "$((TCP_MEM_HIGH_BYTES / 3))" "$profile_hard_cap")
   else
     if (( MEMORY_MIB <= 4096 )); then
       TCP_MEM_MAX_BYTES=$((MEMORY_MIB * 1048576 / 8))
     else
       TCP_MEM_MAX_BYTES=$((512 * 1048576 + (MEMORY_MIB - 4096) * 1048576 / 16))
     fi
-    TCP_MEM_MAX_BYTES=$(clamp "$(align_down "$TCP_MEM_MAX_BYTES" 1048576)" "$((8 * 1048576))" "$((4096 * 1048576))")
+    TCP_MEM_MAX_BYTES=$(clamp "$(align_down "$TCP_MEM_MAX_BYTES" 1048576)" "$((8 * 1048576))" "$((2048 * 1048576))")
     TCP_MEM_HIGH_BYTES=$(align_down "$((TCP_MEM_MAX_BYTES * 3 / 4))" 1048576)
     TCP_MEM_LOW_BYTES=$(align_down "$((TCP_MEM_MAX_BYTES / 2))" 1048576)
-    mem_cap=$(min "$((TCP_MEM_HIGH_BYTES / 4))" "$profile_hard_cap")
   fi
-  if (( mem_cap >= 1048576 )); then
-    mem_cap=$(align_down "$mem_cap" 1048576)
+
+  if [[ -n "$MAX_BUFFER_MIB" ]]; then
+    user_cap_bytes=$((MAX_BUFFER_MIB * 1048576))
+    recv_mem_cap=$(min "$((TCP_MEM_HIGH_BYTES / 3))" "$user_cap_bytes")
+    send_mem_cap=$(min "$((TCP_MEM_HIGH_BYTES / 4))" "$user_cap_bytes")
   else
-    mem_cap=$(align_down "$mem_cap" 262144)
-    if (( mem_cap < 262144 )); then mem_cap=262144; fi
+    recv_mem_cap=$(min "$((TCP_MEM_HIGH_BYTES / 3))" "$(min "$profile_recv_cap" "$tier_recv_cap")")
+    send_mem_cap=$(min "$((TCP_MEM_HIGH_BYTES / 4))" "$(min "$profile_send_cap" "$tier_send_cap")")
   fi
+  for _cap_var in recv_mem_cap send_mem_cap; do
+    if (( ${!_cap_var} >= 1048576 )); then
+      printf -v "$_cap_var" '%s' "$(align_down "${!_cap_var}" 1048576)"
+    else
+      printf -v "$_cap_var" '%s' "$(align_down "${!_cap_var}" 262144)"
+      if (( ${!_cap_var} < 262144 )); then printf -v "$_cap_var" '%s' 262144; fi
+    fi
+  done
 
   PAGE_SIZE=$(getconf PAGESIZE 2>/dev/null || say 4096)
   is_uint "$PAGE_SIZE" || PAGE_SIZE=4096
   TCP_MEM_PAGES="$((TCP_MEM_LOW_BYTES / PAGE_SIZE)) $((TCP_MEM_HIGH_BYTES / PAGE_SIZE)) $((TCP_MEM_MAX_BYTES / PAGE_SIZE))"
 
-  # 单连接上限向上取整到 1 MiB（极小内存按 256 KiB），并约束在 [socket_min, mem_cap] 内。
-  socket_min=$(min "$socket_floor" "$mem_cap")
-  if (( mem_cap >= 1048576 )); then
-    BUFFER_BYTES=$(align_up "$BUFFER_TARGET_BYTES" 1048576)
+  recv_min=$(min "$socket_floor" "$recv_mem_cap")
+  send_min=$(min "$socket_floor" "$send_mem_cap")
+  if (( recv_mem_cap >= 1048576 )); then
+    RECV_BUFFER_BYTES=$(align_up "$RECV_TARGET_BYTES" 1048576)
   else
-    BUFFER_BYTES=$(align_up "$BUFFER_TARGET_BYTES" 262144)
+    RECV_BUFFER_BYTES=$(align_up "$RECV_TARGET_BYTES" 262144)
   fi
-  BUFFER_BYTES=$(clamp "$BUFFER_BYTES" "$socket_min" "$mem_cap")
+  if (( send_mem_cap >= 1048576 )); then
+    SEND_BUFFER_BYTES=$(align_up "$SEND_TARGET_BYTES" 1048576)
+  else
+    SEND_BUFFER_BYTES=$(align_up "$SEND_TARGET_BYTES" 262144)
+  fi
+  RECV_BUFFER_BYTES=$(clamp "$RECV_BUFFER_BYTES" "$recv_min" "$recv_mem_cap")
+  SEND_BUFFER_BYTES=$(clamp "$SEND_BUFFER_BYTES" "$send_min" "$send_mem_cap")
+  SEND_BUFFER_BYTES=$(min "$SEND_BUFFER_BYTES" "$RECV_BUFFER_BYTES")
+  BUFFER_BYTES=$RECV_BUFFER_BYTES
 
   # 初始 TCP 缓冲（tcp_rmem/tcp_wmem 中间值）按内存与场景保守分档：
-  # 保留 tcp_moderate_rcvbuf=1 自动调节，避免小内存高并发代理因每连接初始值过大触发 tcp_mem 压力。
+  # 保留 tcp_moderate_rcvbuf=1 自动调节，避免初始缓冲过大引起新建连接突发或高并发内存压力。
   case "$PROFILE" in
     latency)
       RECV_DEFAULT_BYTES=131072
@@ -1360,13 +1422,18 @@ calculate() {
     balanced)
       RECV_DEFAULT_BYTES=131072
       SEND_DEFAULT_BYTES=32768
-      if (( MEMORY_MIB >= 4096 && BUFFER_BYTES >= 16 * 1048576 )); then
+      ;;
+    streaming)
+      if (( MEMORY_MIB < 1536 )); then
+        RECV_DEFAULT_BYTES=131072
+        SEND_DEFAULT_BYTES=32768
+      else
         RECV_DEFAULT_BYTES=262144
         SEND_DEFAULT_BYTES=65536
       fi
       ;;
-    streaming|bulk)
-      if (( MEMORY_MIB < 1024 )); then
+    bulk)
+      if (( MEMORY_MIB < 1536 )); then
         RECV_DEFAULT_BYTES=131072
         SEND_DEFAULT_BYTES=32768
       elif (( MEMORY_MIB < 4096 )); then
@@ -1378,11 +1445,11 @@ calculate() {
       fi
       ;;
   esac
-  RECV_DEFAULT_BYTES=$(align_down "$(clamp "$RECV_DEFAULT_BYTES" 131072 "$((BUFFER_BYTES / 4))")" 4096)
-  SEND_DEFAULT_BYTES=$(align_down "$(clamp "$SEND_DEFAULT_BYTES" 16384 "$((BUFFER_BYTES / 8))")" 4096)
+  RECV_DEFAULT_BYTES=$(align_down "$(clamp "$RECV_DEFAULT_BYTES" 131072 "$((RECV_BUFFER_BYTES / 4))")" 4096)
+  SEND_DEFAULT_BYTES=$(align_down "$(clamp "$SEND_DEFAULT_BYTES" 16384 "$((SEND_BUFFER_BYTES / 8))")" 4096)
   if (( RECV_DEFAULT_BYTES < 4096 )); then RECV_DEFAULT_BYTES=4096; fi
   if (( SEND_DEFAULT_BYTES < 4096 )); then SEND_DEFAULT_BYTES=4096; fi
-  OPTMEM_MAX=$(clamp "$(align_up "$((BUFFER_BYTES / 64))" 65536)" 65536 262144)
+  OPTMEM_MAX=$(clamp "$(align_up "$((RECV_BUFFER_BYTES / 64))" 65536)" 65536 262144)
 
   BACKLOG=$((bottleneck * profile_backlog))
   local backlog_cap=65536
@@ -1392,10 +1459,10 @@ calculate() {
   SOMAXCONN=$(clamp "$((BACKLOG / 2))" 4096 32768)
   NETDEV_BUDGET=$((300 + CURVE_STEP * 150))
   NETDEV_BUDGET_USECS=$((3000 + CURVE_STEP * 700))
-  FQ_LIMIT=$(clamp "$((BDP_BYTES / MTU * 2 + 4096))" 4096 65536)
-  FQ_FLOW_LIMIT=$((100 + CURVE_STEP * 40))
+  FQ_LIMIT=$(clamp "$((BDP_BYTES / MTU + 2048))" 4096 32768)
+  FQ_FLOW_LIMIT=$((100 + CURVE_STEP * 20))
   FQ_QUANTUM=$((MTU * 2))
-  FQ_INITIAL_QUANTUM=$((MTU * (8 + CURVE_STEP * 2)))
+  FQ_INITIAL_QUANTUM=$((MTU * (10 + CURVE_STEP / 3)))
   # FQ-PIE 流表：旧版固定 1024，实测高并发代理下几乎每个包都在新建流（刷表），
   # 使每流状态（target/deficit）被反复重建，PIE 的公平性与抑抖基本失效。
   if [[ "$FQ_PIE_FLOWS_REQUEST" == auto ]]; then
@@ -1404,9 +1471,9 @@ calculate() {
     FQ_PIE_FLOWS=$(clamp "$FQ_PIE_FLOWS_REQUEST" 256 65536)
   fi
   PIE_TARGET_MS=$(clamp "$((RTT_MS * (5 + CURVE_STEP) / 100))" 5 30)
-  qdisc_mem_cap=$(min "$(align_down "$((MEMORY_MIB * 1048576 / 16))" 1048576)" "$((128 * 1048576))")
+  qdisc_mem_cap=$(min "$(align_down "$((MEMORY_MIB * 1048576 / 16))" 1048576)" "$((64 * 1048576))")
   if (( qdisc_mem_cap < 4 * 1048576 )); then qdisc_mem_cap=$((4 * 1048576)); fi
-  QDISC_MEMORY=$(clamp "$(align_up "$((BUFFER_BYTES / 2))" 1048576)" "$((4 * 1048576))" "$qdisc_mem_cap")
+  QDISC_MEMORY=$(clamp "$(align_up "$((SEND_BUFFER_BYTES / 2))" 1048576)" "$((4 * 1048576))" "$qdisc_mem_cap")
   # ── 出口整形 ──────────────────────────────────────────────────
   # 只用 cake 整形：实测 Debian 6.1 内核上 `tc qdisc ... fq maxrate` 会被接受
   # 但完全不执行（配 650mbit 仍跑出 858 Mbps），不能作为整形手段。
@@ -1467,7 +1534,7 @@ calculate() {
       tsq_target=$(align_up "$((bottleneck * 250))" 65536)
       tsq_min=262144; tsq_max=1048576 ;;
   esac
-  tsq_max=$(min "$tsq_max" "$((BUFFER_BYTES / 4))")
+  tsq_max=$(min "$tsq_max" "$((SEND_BUFFER_BYTES / 4))")
   TCP_LIMIT_OUTPUT_BYTES=$(align_down "$(clamp "$tsq_target" "$tsq_min" "$tsq_max")" 4096)
   if (( TCP_LIMIT_OUTPUT_BYTES < 131072 )); then TCP_LIMIT_OUTPUT_BYTES=131072; fi
   select_congestion_control
@@ -1565,11 +1632,11 @@ EOF
   emit_setting net.core.default_qdisc "$QDISC"
   emit_setting net.ipv4.tcp_congestion_control "$CC"
   say
-  say "# BDP-aware socket ceilings; TCP receive auto-tuning remains enabled"
-  emit_setting net.core.rmem_max "$BUFFER_BYTES"
-  emit_setting net.core.wmem_max "$BUFFER_BYTES"
-  emit_setting net.ipv4.tcp_rmem "4096 $RECV_DEFAULT_BYTES $BUFFER_BYTES"
-  emit_setting net.ipv4.tcp_wmem "4096 $SEND_DEFAULT_BYTES $BUFFER_BYTES"
+  say "# BDP-aware socket ceilings; restrained send cap curbs BBR overshoot & high retransmissions"
+  emit_setting net.core.rmem_max "$RECV_BUFFER_BYTES"
+  emit_setting net.core.wmem_max "$SEND_BUFFER_BYTES"
+  emit_setting net.ipv4.tcp_rmem "4096 $RECV_DEFAULT_BYTES $RECV_BUFFER_BYTES"
+  emit_setting net.ipv4.tcp_wmem "4096 $SEND_DEFAULT_BYTES $SEND_BUFFER_BYTES"
   emit_setting net.ipv4.tcp_moderate_rcvbuf 1
   emit_setting net.ipv4.tcp_window_scaling 1
   emit_setting net.ipv4.tcp_limit_output_bytes "$TCP_LIMIT_OUTPUT_BYTES"
@@ -1645,18 +1712,18 @@ preview_config() {
   fi
   say "  • 算法：$CC + $QDISC（$PROFILE，缓冲/队列倍率 $CURVE）"
   say "  • 整形：$shape_text"
-  say "  • 缓冲：单连接上限 $(human_bytes "$BUFFER_BYTES")（初始接收 $(human_bytes "$RECV_DEFAULT_BYTES") / 发送 $(human_bytes "$SEND_DEFAULT_BYTES")，TSQ $(human_bytes "$TCP_LIMIT_OUTPUT_BYTES")）"
+  say "  • 缓冲上限：接收 $(human_bytes "$RECV_BUFFER_BYTES") / 发送 $(human_bytes "$SEND_BUFFER_BYTES")（初始 $(human_bytes "$RECV_DEFAULT_BYTES") / $(human_bytes "$SEND_DEFAULT_BYTES")，TSQ $(human_bytes "$TCP_LIMIT_OUTPUT_BYTES")）"
   say "  • 全局 tcp_mem：低 $(human_bytes "$TCP_MEM_LOW_BYTES") / 压力 $(human_bytes "$TCP_MEM_HIGH_BYTES") / 上限 $(human_bytes "$TCP_MEM_MAX_BYTES")"
-  if (( BUFFER_BYTES < BUFFER_TARGET_BYTES && BDP_BYTES > 0 )); then
+  if (( RECV_BUFFER_BYTES < RECV_TARGET_BYTES && BDP_BYTES > 0 )); then
     local actual_bdp_ratio
-    actual_bdp_ratio=$(LC_ALL=C awk -v buf="$BUFFER_BYTES" -v bdp="$BDP_BYTES" 'BEGIN{printf "%.1f", buf/bdp}')
-    warn "单连接缓冲受内存或场景上限约束：目标 $(human_bytes "$BUFFER_TARGET_BYTES")，实际 $(human_bytes "$BUFFER_BYTES")（约 ${actual_bdp_ratio}×BDP）；请用 diagnose 核验是否 rwnd/sndbuf 受限"
-    if (( BUFFER_BYTES < BDP_BYTES * 2 )); then
-      warn "当前单连接上限低于 2×BDP，高延迟单流可能无法跑满；请核对带宽/RTT 输入或服务器内存"
+    actual_bdp_ratio=$(LC_ALL=C awk -v buf="$RECV_BUFFER_BYTES" -v bdp="$BDP_BYTES" 'BEGIN{printf "%.1f", buf/bdp}')
+    info "接收缓冲上限已按内存/场景安全边界收敛至 $(human_bytes "$RECV_BUFFER_BYTES")（约 ${actual_bdp_ratio}×BDP），避免过度放大窗口引发突发重传"
+    if (( RECV_BUFFER_BYTES < BDP_BYTES * 3 / 2 )); then
+      warn "当前接收上限低于 1.5×BDP，高延迟单流可能受窗口约束；可检查带宽/RTT 输入或用 --max-buffer-mib 调整"
     fi
   fi
   if [[ "$PROFILE" == streaming || "$PROFILE" == bulk ]]; then
-    info "缓冲上限为自动调节边界而非预分配内存；对端窗口、线路与 CPU 仍可能限制单线程速度"
+    info "缓冲采用克制上限（发送侧略严于接收侧）以抑制限速端口突发丢包与高重传；仍偏高时可用 --max-buffer-mib N（如 24 或 32）进一步收紧"
   fi
   say "  • 设备：$IFACE，$CPU_COUNT 核 / ${MEMORY_MIB} MiB，RPS $rps_text"
   [[ "$QDISC" == fq_pie ]] && say "  • FQ-PIE：$FQ_PIE_FLOWS 个流"
