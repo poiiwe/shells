@@ -10,6 +10,31 @@
 #   - 新增按内存容量分档的单连接上限（≤512M:16/12MiB、1G:32/24MiB、2G:48/36MiB、4G:64/48MiB、8G+:96/64MiB），并适度收紧全局 tcp_mem 占用。
 #   - 新增 `--max-buffer-mib N`（或 `auto`），支持在重度限速/丢包线路上显式手动封顶单连接缓冲（如 24 或 32 MiB）。
 #   - 收紧 `sch_fq` 初始突发量子（`initial_quantum` 由 24×MTU 降至 10~13×MTU）与单流包队列上限，减少新流起速突发丢包；非交互零参数 `auto` 默认带宽由 1000 Mbps 下调至更稳健的 500 Mbps。
+# v3.8.0:
+# · 新增 iperf3 单线程实测调优与交互式带宽来源选择：
+#   - 新增 `iperf3` 子命令：服务端临时启动 `iperf3 -s --one-off -J`，打印家中客户端执行的
+#     单线程命令 `iperf3 -c HOST -p PORT -t 10 -P 1 -R`，等待一次测速后读取 JSON 吞吐，并进入
+#     方案预览/确认/应用流程；`--iperf3-result FILE` 可直接读取已有 iperf3 -J JSON（不启动服务端）。
+#   - 向导与快速优化的带宽输入改为“手动输入 / iperf3 单线程实测”选项；主菜单新增第 10 项。
+#   - 交互式 quick 预览后进入与向导一致的选项复核菜单，可继续修改带宽/RTT/模式/高级项；
+#   - 新增 `--iperf3-port/-host/-wait`；解析优先采用接收侧 goodput，否则采用发送侧吞吐；
+#     实测值四舍五入到 1-100000 Mbps，并在确认前明确提示它只是当前条件下的观察值而非线路容量。
+# v3.7.0:
+# · 面向晚高峰/限速线路的 BBR+FQ 抗重传与单流优化：
+#   - 新增 fq 每流 pacing 上限（默认 auto = 瓶颈带宽 96%，--fq-maxrate-mbps 可改或 off）：
+#     用本机 fq 排队吸收 BBR 的 2.77× Startup / 1.25× 探测突发，避免撞端口或云厂商 policer
+#     的硬上限后被随机丢包；仅约束单流 pacing，仍是 BBR + FQ + 不整形。
+#   - fq 哈希桶按 BACKLOG 放大到 2 的幂（1024–16384），降低晚高峰高并发代理的流哈希碰撞。
+#   - 预览展示 pacing 上限/占比/桶数；该设置随 INPUT_STATE_FILE 保存并在 switch 时复用。
+#   - 说明：Linux 5.15–6.12 在启用 pacing 时 TSQ 按 pacing_rate>>10 自算，不采用
+#     tcp_limit_output_bytes，因此 BBR+FQ 压重传的重点放在 fq maxrate 而非继续压 TSQ。
+# v3.6.6:
+# · 修复诊断与无基线卸载的收尾问题，并补齐兼容性/显示细节：
+#   - diagnose 的 rwnd/sndbuf 提示恢复连接端点：兼容 `ss -H ... state established` 省略 State 列（4 列）的输出；
+#   - 无基线兜底卸载因非本工具配置或自定义 class/filter 跳过清理时返回失败并保留备份，不再误报“卸载清理完成”；
+#   - `--dry-run install` 与其它预览一致不再要求 root；RTT 预览补充抖动；修正配置注释中 `average=n/ams`；
+#   - 支持 NO_COLOR 环境变量；`human_bytes` 在小于 1 KiB 时显示 B；
+#   - 关联数组判空改用参数展开（不再依赖 Bash 4.2 专属 `[[ -v ]]`），并在启动时明确提示 Bash 4.2+ 要求。
 # v3.6.4:
 # · 优化 TCP 缓存参数数值模型：
 #   - 为所有场景（含 bulk/balanced/latency）引入明确单连接硬上限与分档全局 tcp_mem 预算，避免大内存主机溢出或过度占用。
@@ -70,7 +95,14 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="3.6.5"
+# 关联数组 / local -A 需要 Bash 4.2+；先给出可读提示，避免旧版 shell
+# 在解析或执行后续函数时才报出难以理解的语法/invalid option 错误。
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2) )); then
+  printf 'tcp-tune.sh 需要 Bash 4.2 或更高版本（当前：%s）\n' "$BASH_VERSION" >&2
+  exit 1
+fi
+
+VERSION="3.8.0"
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 CLI_FILE="/usr/local/sbin/tcp-tune"
 CONFIG_FILE="/etc/sysctl.d/99-tcp-tune.conf"
@@ -119,6 +151,16 @@ RTT_JITTER_MS=""
 RTT_RECEIVED=""
 RTT_LOSS_PCT=""
 RTT_SOURCE="manual"
+IPERF3_PORT="5201"
+IPERF3_HOST=""
+IPERF3_WAIT="180"
+IPERF3_RESULT_FILE=""
+IPERF3_BPS=""
+IPERF3_MBPS=""
+IPERF3_RETRANS=""
+IPERF3_SECONDS=""
+IPERF3_STREAMS=""
+IPERF3_REVERSE=0
 MEMORY_MIB=""
 MAX_BUFFER_MIB=""
 PROFILE="streaming"
@@ -148,6 +190,9 @@ ADAPT=0
 RETRANS_POLICY="throughput"
 FQ_PIE_FLOWS_REQUEST="auto"
 FQ_PIE_FLOWS=""
+FQ_MAXRATE_REQUEST="auto"
+FQ_MAXRATE_KBIT=""
+FQ_BUCKETS=1024
 ASSUME_YES=0
 NON_INTERACTIVE=0
 AUTO_FLAG_SEEN=0
@@ -157,7 +202,8 @@ UNINSTALL_PURGE=0
 TUNING_EXPLICIT=0
 RESOLVE_CONFLICTS=0
 ABSORB_ORPHANS=0
-NO_COLOR=0
+# 尊重 NO_COLOR 约定（任意非空值即禁用颜色）；--no-color 也会将此处置 1。
+NO_COLOR="${NO_COLOR:+1}"; NO_COLOR="${NO_COLOR:-0}"
 VERBOSE=0
 APPLIED_FILES=()
 ORPHAN_FILES=()
@@ -169,7 +215,7 @@ READONLY_CONFLICTS=()
 QDISC_ARGS=()
 QDISC_RESTORE_ARGS=()
 
-if [[ -t 1 && "${TERM:-dumb}" != "dumb" ]]; then
+if [[ -t 1 && "${TERM:-dumb}" != "dumb" && "$NO_COLOR" == 0 ]]; then
   C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_CYAN=$'\033[36m'
   C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_RED=$'\033[31m'
 else
@@ -249,6 +295,7 @@ reset_session_defaults() {
   ROLE="host"; IFACE="auto"
   TUNE_RPS="auto"; NIC_TUNE=0
   FQ_PIE_FLOWS_REQUEST="auto"; FQ_PIE_FLOWS=""
+  FQ_MAXRATE_REQUEST="auto"
   TUNING_EXPLICIT=0; RESOLVE_CONFLICTS=0; ABSORB_ORPHANS=0
   UNINSTALL_REMOVE_CLI=0; UNINSTALL_PURGE=0
 }
@@ -291,7 +338,7 @@ load_tuning_settings() {
       QDISC) QDISC_REQUEST=$value ;;
       CC) CC_REQUEST=$value ;;
       SHAPE) SHAPE_REQUEST=$value ;;
-      PROFILE|CAKE_RATE_MBPS|FQ_PIE_FLOWS_REQUEST|RETRANS_POLICY|MAX_BUFFER_MIB) printf -v "$key" '%s' "$value" ;;
+      PROFILE|CAKE_RATE_MBPS|FQ_PIE_FLOWS_REQUEST|FQ_MAXRATE_REQUEST|RETRANS_POLICY|MAX_BUFFER_MIB) printf -v "$key" '%s' "$value" ;;
     esac
   done < "$INPUT_STATE_FILE"
   [[ "$PROFILE" != single ]] || PROFILE=streaming
@@ -306,7 +353,7 @@ save_link_settings() {
     done
     printf 'MODE=%s\nQDISC=%s\nCC=%s\nSHAPE=%s\n' "$mode_label" "$QDISC" "$CC" "$SHAPE_REQUEST"
     printf 'PROFILE=%s\nCAKE_RATE_MBPS=%s\nFQ_PIE_FLOWS_REQUEST=%s\n' "$PROFILE" "$CAKE_RATE_MBPS" "$FQ_PIE_FLOWS_REQUEST"
-    printf 'RETRANS_POLICY=%s\nMAX_BUFFER_MIB=%s\n' "$RETRANS_POLICY" "$MAX_BUFFER_MIB"
+    printf 'RETRANS_POLICY=%s\nMAX_BUFFER_MIB=%s\nFQ_MAXRATE_REQUEST=%s\n' "$RETRANS_POLICY" "$MAX_BUFFER_MIB" "$FQ_MAXRATE_REQUEST"
   } | atomic_write "$INPUT_STATE_FILE" 0644
 }
 
@@ -334,6 +381,7 @@ usage() {
     bash tcp-tune.sh status                       # 查看内核算法、缓冲、队列、重传率与持久化状态
     bash tcp-tune.sh diagnose [--test-port 端口]  # 测速期间运行：诊断窗口限制、缓冲与活动连接
     bash tcp-tune.sh rtt [--rtt-line|--rtt-host]  # 单独测量到移动/电信或自定义目标的 RTT
+    sudo bash tcp-tune.sh iperf3 [参数]            # 临时起 iperf3 服务端，按家中客户端单线程实测值调优
 
   【回滚与卸载】
     sudo bash tcp-tune.sh restore [--yes]         # 撤销最近一次应用，恢复上一份快照
@@ -364,7 +412,7 @@ usage() {
 
   【调优模式与算法】
     --mode NAME              一键预设模式（后面单独指定的 --qdisc/--cc/--shape 会覆盖预设）：
-                               throughput（默认）: BBR + FQ + 不整形 + streaming 克制型单流缓冲
+                               throughput（默认）: BBR + FQ + 不整形 + 每流 pacing 上限 96% 瓶颈带宽
                                balanced          : BBR + FQ-PIE + 不整形 + 综合均衡缓冲
                                latency           : BBR + FQ-PIE + 不整形 + 紧凑低延迟缓冲
                                cake              : BBR + CAKE 固定整形（按瓶颈带宽限速）
@@ -391,6 +439,11 @@ usage() {
                                throughput（默认）: ≤1% 快速回升，1%-3% 定期探测，连续 >3% 降 6%，>8% 立即降 15%
                                balanced          : ≤0.3% 两窗回升，>2% 温和退让（对丢包更敏感）
     --fq-pie-flows N         FQ-PIE 流表桶数：auto（默认，按连接容量推算）或 256-65536
+    --fq-maxrate-mbps MODE   FQ 每流 pacing 上限（仅 fq 生效；不是整机限速）：
+                               auto（默认，仅 BBR）: 瓶颈带宽的 96%，让 BBR 的 2.77×/1.25× 探测突发
+                                             先在本机 fq 排队，避免越过端口/云 policer 被丢包重传
+                               off          : 不设上限（清掉旧的每流 maxrate）
+                               N（正整数）  : 指定每流上限 N Mbps
     --rps MODE               多核软中断分发 RPS/RFS：auto（单 RX 队列且多核时自动开启）| on | off
     --nic-tune               尝试开启网卡 GRO / GSO / TSO / checksum 等吞吐型硬件卸载
 
@@ -400,13 +453,17 @@ usage() {
     --remove-cli             仅用于 uninstall：卸载网络配置的同时删除 /usr/local/sbin/tcp-tune 命令
     --purge                  仅用于 uninstall：彻底卸载（同时删除 tcp-tune 命令、全部备份与锁文件）
     --test-port N            仅用于 diagnose：按本机源/目标端口 N（1-65535）筛选活动连接
+    --iperf3-port N          仅用于 iperf3：临时服务端端口（默认 5201，测完自动退出）
+    --iperf3-host HOST       仅用于 iperf3：客户端命令显示的服务器地址（NAT 后请填公网 IP）
+    --iperf3-wait N          仅用于 iperf3：等待客户端连接的最长秒数（默认 180，5-3600）
+    --iperf3-result FILE     仅用于 iperf3：直接读取已有 `iperf3 -J` 结果，不启动服务端
 
   【运行控制】
     -y, --yes                跳过所有交互确认（非交互自动化执行必选，auto 子命令默认自带）
     --non-interactive        强制非交互模式（等价于 --yes，且绝不弹出任何交互菜单或输入提示）
     --dry-run                仅预览执行计划与参数，不修改网络、配置或文件（支持 apply/quick/setup/uninstall 等）
     --verbose                预览时打印完整生成的 sysctl 配置文件与 tc 命令
-    --no-color               禁用终端彩色输出（适合日志采集、CI/CD 与批量运维）
+    --no-color               禁用终端彩色输出（也支持 NO_COLOR 环境变量；适合日志采集、CI/CD）
     -V, --version            显示当前版本号与实际运行文件路径
     -h, --help               显示本帮助说明
 
@@ -469,7 +526,7 @@ usage() {
      # 单独测试自定义目标 RTT（例如客户端所在地域节点）
      bash tcp-tune.sh rtt --rtt-host 1.1.1.1
 
-  6. 安全回滚与分层卸载
+ 6. 安全回滚与分层卸载
      # 仅撤销最近一次应用（恢复到上一步配置）
      sudo bash tcp-tune.sh restore --yes
 
@@ -485,15 +542,33 @@ usage() {
      # 彻底卸载：恢复网络设置并删除 tcp-tune 命令、所有历史备份与锁文件
      sudo bash tcp-tune.sh uninstall --purge --yes
 
+  7. 用家中 iperf3 单线程实测值调优
+     # 服务端启动一次性 iperf3 server，并打印客户端命令；测完自动读取服务端 JSON 结果
+     sudo bash tcp-tune.sh iperf3 --iperf3-port 5201
+     # 家中电脑执行（-P 1 单线程；-R 让服务端发送，正好测试 BBR+FQ 的发送方向）：
+     #   iperf3 -c <服务器公网IP> -p 5201 -t 10 -P 1 -R
+     # 完成后脚本会用实测吞吐生成方案并询问确认；如已有 JSON，可用 --iperf3-result FILE
+     sudo bash tcp-tune.sh iperf3 --iperf3-result /path/to/iperf3.json --yes
+
 ================================================================================
 四、关键机制与使用说明
 ================================================================================
+  • 运行环境：Linux + Bash 4.2+（关联数组）；需要 root 的操作会在执行前检查。
   • 非交互默认策略：`auto` / `quick --yes` / `setup --yes` 未填带宽时按物理网卡速率（<500M）或默认
     500 Mbps（避免未知跨境 VPS 按 1G 虚高估算导致缓冲过大）；未填 RTT 时依次测移动→电信，若均不通则
     回退 150 ms 并告警。若显式指定 --rtt-line 或 --rtt-host，探测失败会直接终止，绝不静默猜测。
   • TCP 缓冲与抗重传保护：接收与发送上限分离计算（发送侧略严于接收侧，默认 streaming 约 2.2×/1.7× BDP，
     封顶 64/48 MiB 并受内存分档约束），防止在 DMIT 等端口限速（Policer）线路上因窗口过大引发 BBR 突发丢包
     与高重传；仍偏高时可用 --max-buffer-mib 24（或 32）进一步收紧，或填客户端实际可用下载带宽。
+  • iperf3 实测调优：`iperf3` 子命令在服务端起 `iperf3 -s --one-off -J`，打印带 `-R -P 1` 的客户端
+    单线程命令并等待一次测速；读取服务端 JSON 的吞吐后进入方案预览/确认流程。也可用 `--iperf3-result`
+    读取客户端侧 `iperf3 -J` JSON。实测吞吐是当时路径条件下的观察值（可能受晚高峰、policer 或窗口限制），
+    并非购买带宽；手动输入向导与快速优化也提供“iperf3 实测/手动输入”选项。
+  • 晚高峰 BBR+FQ 抗重传：fq 的 maxrate 是每流 pacing 上限，默认按瓶颈带宽 96% 设置（自动留 4% 余量），
+    BBR 的 2.77× Startup 和 1.25× 探测突发会先在本机 fq 排队，不再撞上端口/云 policer 的硬上限被随机丢包；
+    fq 哈希桶随连接队列放大（1024–16384）降低高并发哈希碰撞。该值是「每流」上限，整机聚合整形仍需
+    --mode cake / --shape。注意 Linux 5.15–6.12 在启用 pacing 时 TSQ 按 pacing_rate>>10 自算，
+    不再采用 tcp_limit_output_bytes，因此晚高峰压重传主要靠上述 maxrate 与窗口上限。
   • 实测核验建议：带宽请填可信链路瓶颈容量（参考同端点多流测速），RTT 尽量填真实业务路径延迟；
     高 RTT 单流吞吐需两端配合（如 iperf3 -R 需同时核对客户端 tcp_rmem），切换算法后请新建连接测试。
   • 事务与备份保障：每次应用均先快照原文件、实时 sysctl、qdisc、RPS、offload 与服务状态，
@@ -538,7 +613,7 @@ align_down() {
 
 option_takes_value() {
   case "$1" in
-    --mbps|--bandwidth-mbps|--local-mbps|--server-mbps|--rtt-ms|--rtt-host|--rtt-line|--memory-mib|--max-buffer-mib|--profile|--mode|--qdisc|--cc|--role|--interface|--curve|--cake-rate-mbps|--shape|--retrans-policy|--fq-pie-flows|--rps|--test-port)
+    --mbps|--bandwidth-mbps|--local-mbps|--server-mbps|--rtt-ms|--rtt-host|--rtt-line|--memory-mib|--max-buffer-mib|--profile|--mode|--qdisc|--cc|--role|--interface|--curve|--cake-rate-mbps|--shape|--retrans-policy|--fq-pie-flows|--fq-maxrate-mbps|--rps|--test-port|--iperf3-port|--iperf3-host|--iperf3-wait|--iperf3-result)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -599,9 +674,14 @@ parse_args() {
         SHAPE_REQUEST=adapt; CAKE_RATE_MBPS=""; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift ;;
       --retrans-policy)  [[ $# -ge 2 ]] || die "$1 缺少策略名称"; RETRANS_POLICY=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
       --fq-pie-flows)    [[ $# -ge 2 ]] || die "$1 缺少数值"; FQ_PIE_FLOWS_REQUEST=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --fq-maxrate-mbps) [[ $# -ge 2 ]] || die "$1 缺少数值"; FQ_MAXRATE_REQUEST=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
       --rps)             [[ $# -ge 2 ]] || die "$1 缺少模式"; TUNE_RPS=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
       --nic-tune)        NIC_TUNE=1; AUTO_FLAG_SEEN=1; shift ;;
       --test-port)       [[ $# -ge 2 ]] || die "$1 缺少端口"; is_uint "$2" || die "--test-port 必须是 1-65535 的端口"; DIAG_PORT=$(norm_uint "$2"); (( DIAG_PORT <= 65535 )) || die "--test-port 必须是 1-65535 的端口"; shift 2 ;;
+      --iperf3-port)     [[ $# -ge 2 ]] || die "$1 缺少端口"; is_uint "$2" || die "--iperf3-port 必须是 1-65535 的端口"; IPERF3_PORT=$(norm_uint "$2"); (( IPERF3_PORT <= 65535 )) || die "--iperf3-port 必须是 1-65535 的端口"; shift 2 ;;
+      --iperf3-host)     [[ $# -ge 2 ]] || die "$1 缺少地址"; IPERF3_HOST=$2; shift 2 ;;
+      --iperf3-wait)     [[ $# -ge 2 ]] || die "$1 缺少秒数"; is_uint "$2" || die "--iperf3-wait 必须是 5-3600 的秒数"; IPERF3_WAIT=$(norm_uint "$2"); (( IPERF3_WAIT >= 5 && IPERF3_WAIT <= 3600 )) || die "--iperf3-wait 必须是 5-3600 的秒数"; shift 2 ;;
+      --iperf3-result)   [[ $# -ge 2 ]] || die "$1 缺少 JSON 文件路径"; IPERF3_RESULT_FILE=$2; shift 2 ;;
       --resolve-conflicts) RESOLVE_CONFLICTS=1; AUTO_FLAG_SEEN=1; shift ;;
       --absorb-orphans)  ABSORB_ORPHANS=1; AUTO_FLAG_SEEN=1; shift ;;
       --remove-cli)      UNINSTALL_REMOVE_CLI=1; shift ;;
@@ -759,6 +839,172 @@ choose_rtt() {
   done
 }
 
+iperf3_require() {
+  command -v iperf3 >/dev/null 2>&1 \
+    || die "未找到 iperf3。请先在服务端安装：apt install iperf3（Debian/Ubuntu）或 dnf install iperf3（RHEL 系）"
+}
+
+detect_iperf3_host() {
+  local iface=$IFACE addr=""
+  [[ -z "$IPERF3_HOST" ]] || { printf '%s' "$IPERF3_HOST"; return 0; }
+  if [[ "$iface" == auto ]]; then iface=$(detect_default_interface || true); fi
+  if [[ -n "$iface" ]] && command -v ip >/dev/null 2>&1; then
+    addr=$(ip -4 -o addr show scope global dev "$iface" 2>/dev/null \
+      | awk '{split($4, a, "/"); print a[1]; exit}' || true)
+  fi
+  if [[ -z "$addr" ]] && command -v hostname >/dev/null 2>&1; then
+    addr=$(hostname -I 2>/dev/null | awk '{print $1; exit}' || true)
+  fi
+  printf '%s' "${addr:-<服务器公网IP>}"
+}
+
+# 输出 5 个以制表符分隔的字段：吞吐(bit/s) / 重传数 / 时长 / 流数 / 是否 reverse。
+parse_iperf3_json() {
+  local file=$1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$file" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+        data = json.load(f)
+except Exception as exc:
+    sys.stderr.write("iperf3 JSON 解析失败: %s\n" % exc)
+    sys.exit(1)
+end = data.get("end") or {}
+sent = end.get("sum_sent") or {}
+recv = end.get("sum_received") or {}
+test_start = (data.get("start") or {}).get("test_start") or {}
+try:
+    sent_bps = float(sent.get("bits_per_second") or 0)
+    recv_bps = float(recv.get("bits_per_second") or 0)
+except (TypeError, ValueError):
+    sent_bps = recv_bps = 0.0
+bps = recv_bps if recv_bps > 0 else sent_bps
+retrans = sent.get("retransmits")
+retrans = "" if retrans is None else str(retrans)
+seconds = sent.get("seconds") or recv.get("seconds") or 0
+streams = test_start.get("num_streams", 0)
+reverse = 1 if test_start.get("reverse") else 0
+print("%.3f\t%s\t%s\t%s\t%s" % (bps, retrans, seconds, streams, reverse))
+PY
+  elif command -v jq >/dev/null 2>&1; then
+    jq -r '
+      ((.end.sum_received.bits_per_second // 0)) as $recv
+      | [
+          (if $recv > 0 then $recv else (.end.sum_sent.bits_per_second // 0) end),
+          (.end.sum_sent.retransmits // ""),
+          (.end.sum_sent.seconds // .end.sum_received.seconds // 0),
+          (.start.test_start.num_streams // 0),
+          (if .start.test_start.reverse then 1 else 0 end)
+        ] | @tsv' "$file"
+  else
+    # iperf3 的 JSON 为 cJSON 缩进输出；无 python3/jq 时按顶层 sum_sent/sum_received 块解析。
+    LC_ALL=C awk '
+      /"sum_sent"[[:space:]]*:/ { sec="sent"; next }
+      /"sum_received"[[:space:]]*:/ { sec="recv"; next }
+      sec=="sent" && sent=="" && /"bits_per_second"/ {
+        v=$0; sub(/^.*:[[:space:]]*/, "", v); sub(/[[:space:]]*,?[[:space:]]*$/, "", v); sent=v+0
+      }
+      sec=="recv" && recv=="" && /"bits_per_second"/ {
+        v=$0; sub(/^.*:[[:space:]]*/, "", v); sub(/[[:space:]]*,?[[:space:]]*$/, "", v); recv=v+0
+      }
+      sec=="sent" && retr=="" && /"retransmits"/ {
+        v=$0; sub(/^.*:[[:space:]]*/, "", v); sub(/[[:space:]]*,?[[:space:]]*$/, "", v); retr=v+0
+      }
+      sec=="sent" && secs=="" && /"seconds"/ {
+        v=$0; sub(/^.*:[[:space:]]*/, "", v); sub(/[[:space:]]*,?[[:space:]]*$/, "", v); secs=v+0
+      }
+      streams=="" && /"num_streams"/ {
+        v=$0; sub(/^.*:[[:space:]]*/, "", v); sub(/[[:space:]]*,?[[:space:]]*$/, "", v); streams=v+0
+      }
+      rev=="" && /"reverse"/ {
+        v=$0; sub(/^.*:[[:space:]]*/, "", v); rev=(v ~ /^(1|true)/) ? 1 : 0
+      }
+      END {
+        printf "%.3f\t%s\t%s\t%s\t%s\n", (recv > 0 ? recv : sent), retr, secs, streams, rev
+      }' "$file"
+  fi
+}
+
+iperf3_measure() {
+  iperf3_require
+  if ! is_uint "$IPERF3_PORT" || (( IPERF3_PORT > 65535 )); then die "--iperf3-port 必须是 1-65535 的端口"; fi
+  if ! is_uint "$IPERF3_WAIT" || (( IPERF3_WAIT < 5 || IPERF3_WAIT > 3600 )); then die "--iperf3-wait 必须是 5-3600 的秒数"; fi
+
+  local result="" tmpdir="" pid="" host="" server_rc=0 deadline=0 parsed
+  if [[ -n "$IPERF3_RESULT_FILE" ]]; then
+    [[ -f "$IPERF3_RESULT_FILE" && -r "$IPERF3_RESULT_FILE" ]] \
+      || { warn "无法读取 iperf3 JSON 文件：$IPERF3_RESULT_FILE"; return 1; }
+    result=$IPERF3_RESULT_FILE
+    info "读取已有 iperf3 JSON：$result"
+  else
+    detect_interface
+    host=$(detect_iperf3_host)
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/tcp-tune-iperf3.XXXXXX") || { warn "无法创建 iperf3 临时目录"; return 1; }
+    result="$tmpdir/result.json"
+    iperf3 -s --one-off -J -p "$IPERF3_PORT" > "$result" 2> "$tmpdir/stderr.log" &
+    pid=$!
+    sleep 1
+    if ! kill -0 "$pid" 2>/dev/null; then
+      warn "iperf3 服务端启动失败（端口 $IPERF3_PORT 可能被占用，或不支持 --one-off/-J）"
+      sed -n '1,3p' "$tmpdir/stderr.log" >&2 || true
+      rm -rf -- "$tmpdir"
+      return 1
+    fi
+    say "已启动临时 iperf3 服务端（TCP $IPERF3_PORT，单次测速后自动退出）。"
+    say "请在家里电脑执行以下单线程命令（-P 1；-R 表示由服务端发往客户端，正是本脚本调优的方向）："
+    say
+    say "    iperf3 -c $host -p $IPERF3_PORT -t 10 -P 1 -R"
+    say
+    say "若 $host 是内网地址，请替换为服务器公网 IP；并在防火墙/安全组放行 TCP $IPERF3_PORT。"
+    say "等待客户端连接（最长 ${IPERF3_WAIT} 秒，Ctrl-C 可取消）..."
+    deadline=$((SECONDS + IPERF3_WAIT))
+    while kill -0 "$pid" 2>/dev/null; do
+      if (( SECONDS >= deadline )); then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        warn "等待 iperf3 客户端超时（${IPERF3_WAIT} 秒），未取得测速结果"
+        rm -rf -- "$tmpdir"
+        return 1
+      fi
+      sleep 1
+    done
+    wait "$pid" || server_rc=$?
+    if (( server_rc != 0 )) || [[ ! -s "$result" ]]; then
+      warn "iperf3 服务端未取得有效结果（退出码 $server_rc）"
+      sed -n '1,5p' "$tmpdir/stderr.log" >&2 || true
+      rm -rf -- "$tmpdir"
+      return 1
+    fi
+  fi
+
+  if ! parsed=$(parse_iperf3_json "$result"); then
+    warn "无法解析 iperf3 JSON 结果：$result"
+    [[ -z "$tmpdir" ]] || rm -rf -- "$tmpdir"
+    return 1
+  fi
+  IFS=$'\t' read -r IPERF3_BPS IPERF3_RETRANS IPERF3_SECONDS IPERF3_STREAMS IPERF3_REVERSE <<< "$parsed"
+  if ! LC_ALL=C awk -v b="$IPERF3_BPS" 'BEGIN { exit !(b + 0 > 0) }'; then
+    warn "iperf3 结果中的吞吐为 0 或无效（可能测速未完成 / 客户端只用单端统计）"
+    [[ -z "$tmpdir" ]] || rm -rf -- "$tmpdir"
+    return 1
+  fi
+  local capped=0
+  IPERF3_MBPS=$(LC_ALL=C awk -v b="$IPERF3_BPS" 'BEGIN { v=b/1000000; if (v < 1) v=1; printf "%d", int(v + 0.5) }')
+  if (( IPERF3_MBPS > 100000 )); then IPERF3_MBPS=100000; capped=1; fi
+  [[ -z "$tmpdir" ]] || rm -rf -- "$tmpdir"
+  local direction="客户端→服务端（上传）" mode_desc="单线程"
+  [[ "$IPERF3_REVERSE" != 1 ]] || direction="服务端→客户端（下载）"
+  [[ "$IPERF3_STREAMS" == 1 ]] || mode_desc="流数 ${IPERF3_STREAMS:-未知}"
+  say
+  ok "iperf3 ${mode_desc}测速完成：${IPERF3_MBPS} Mbps（原始 ${IPERF3_BPS} bit/s，${IPERF3_SECONDS}s，$direction）"
+  (( capped == 0 )) || warn "实测吞吐超过 100000 Mbps，已按上限 100000 Mbps 参与计算"
+  if [[ "$IPERF3_RETRANS" =~ ^[0-9]+$ ]] && (( IPERF3_RETRANS > 0 )); then
+    info "服务端发送侧重传段数：$IPERF3_RETRANS（如持续偏高，可再配合 --max-buffer-mib 收敛）"
+  fi
+  return 0
+}
+
 validate_inputs() {
   local name value
   for name in LOCAL_MBPS SERVER_MBPS RTT_MS MEMORY_MIB; do
@@ -805,6 +1051,14 @@ validate_inputs() {
       is_uint "$FQ_PIE_FLOWS_REQUEST" || die "fq-pie-flows 必须是 auto 或正整数（当前：${FQ_PIE_FLOWS_REQUEST:-空}）"
       FQ_PIE_FLOWS_REQUEST=$(norm_uint "$FQ_PIE_FLOWS_REQUEST")
       (( FQ_PIE_FLOWS_REQUEST >= 256 && FQ_PIE_FLOWS_REQUEST <= 65536 )) || die "fq-pie-flows 范围是 256-65536"
+      ;;
+  esac
+  case "$FQ_MAXRATE_REQUEST" in
+    auto|off) ;;
+    *)
+      is_uint "$FQ_MAXRATE_REQUEST" || die "fq-maxrate-mbps 必须是 auto、off 或正整数（当前：${FQ_MAXRATE_REQUEST:-空}）"
+      FQ_MAXRATE_REQUEST=$(norm_uint "$FQ_MAXRATE_REQUEST")
+      (( FQ_MAXRATE_REQUEST <= 100000 )) || die "fq-maxrate-mbps 不能超过 100000 Mbps"
       ;;
   esac
   [[ "$IFACE" == auto || ( "$IFACE" != -* && "$IFACE" =~ ^[a-zA-Z0-9_.:@-]+$ ) ]] || die "网卡名称含有非法字符"
@@ -969,6 +1223,33 @@ choose_max_buffer() {
   fi
 }
 
+choose_fq_maxrate() {
+  local choice default=1 hint
+  case "$FQ_MAXRATE_REQUEST" in
+    auto) default=1 ;;
+    off) default=2 ;;
+    *) default=3 ;;
+  esac
+  choose_option choice "FQ 每流 pacing 上限（仅 fq 生效，不是整机限速）" "$default" \
+    'auto|自动：瓶颈带宽的 96%（推荐，晚高峰抗重传）' \
+    'off|关闭：unlimited（追求极限单流速度时）' \
+    'custom|手动指定上限（Mbps）'
+  case "$choice" in
+    auto) FQ_MAXRATE_REQUEST=auto ;;
+    off) FQ_MAXRATE_REQUEST=off ;;
+    custom)
+      hint=$FQ_MAXRATE_REQUEST
+      if ! is_uint "$hint"; then
+        hint=$(min "$LOCAL_MBPS" "$SERVER_MBPS")
+        hint=$((hint * 96 / 100))
+        (( hint > 0 )) || hint=1
+      fi
+      FQ_MAXRATE_REQUEST=$(prompt_uint "FQ 每流 pacing 上限（Mbps）" "$hint" 1 100000) || return 1
+      ;;
+  esac
+  info "FQ 每流 pacing 上限：${FQ_MAXRATE_REQUEST}"
+}
+
 choose_tuning() {
   local choice cap_label
   while true; do
@@ -977,13 +1258,15 @@ choose_tuning() {
     say "当前选择：${CC_REQUEST} + ${QDISC_REQUEST}，整形 ${SHAPE_REQUEST}，缓冲上限 ${cap_label}"
     choose_option choice "单独调整（其他选择保留）" 1 \
       'queue|队列算法' 'cc|拥塞控制算法' 'shape|整形 / 自适应' \
-      'bufcap|单连接最大缓冲上限（MiB）' 'back|返回方案预览' \
+      'bufcap|单连接最大缓冲上限（MiB）' 'fqpacing|FQ 每流 pacing 上限（晚高峰抗重传）' \
+      'back|返回方案预览' \
       'policy|自适应重传策略'
     case "$choice" in
       queue) choose_queue ;;
       cc) choose_cc ;;
       shape) choose_shape ;;
       bufcap) choose_max_buffer ;;
+      fqpacing) choose_fq_maxrate ;;
       back) return 0 ;;
       policy) choose_option RETRANS_POLICY "重传策略（仅自适应整形生效）" "$(option_index "$RETRANS_POLICY" throughput balanced)" \
         'throughput|吞吐优先：允许少量重传，恢复更快' 'balanced|均衡：对持续重传更敏感' ;;
@@ -1031,18 +1314,73 @@ choose_yes_no() {
   [[ "$result" == yes ]] && printf -v "$target" '%s' 1 || printf -v "$target" '%s' 0
 }
 
+choose_bandwidth_source() {
+  local source
+  while true; do
+    choose_option source "瓶颈带宽来源" 1 \
+      'manual|手动输入本地宽带与服务器端口' \
+      'iperf3|iperf3 单线程实测（服务端启动 server，家中客户端测试）'
+    case "$source" in
+      manual)
+        LOCAL_MBPS=$(prompt_uint "本地宽带（Mbps）" "1000" 1 100000) || return 1
+        SERVER_MBPS=$(prompt_uint "服务器端口（Mbps）" "1000" 1 100000) || return 1
+        return 0
+        ;;
+      iperf3)
+        if ! command -v iperf3 >/dev/null 2>&1; then
+          warn "未找到 iperf3；请先安装（apt install iperf3 / dnf install iperf3），或改用手动输入"
+          continue
+        fi
+        if iperf3_measure; then
+          LOCAL_MBPS=$IPERF3_MBPS; SERVER_MBPS=$IPERF3_MBPS
+          info "已把 iperf3 单线程实测值 ${IPERF3_MBPS} Mbps 同时填入本地宽带与服务器端口"
+          return 0
+        fi
+        warn "iperf3 单线程测速未完成，可重试或改用手动输入"
+        ;;
+    esac
+  done
+}
+
+iperf3_tune() {
+  local choice
+  iperf3_measure || die "iperf3 单线程测速失败，未修改任何配置"
+  if is_interactive; then
+    choose_option choice "如何使用 iperf3 实测结果（${IPERF3_MBPS} Mbps）" 1 \
+      'measured|用实测单线程吞吐作为瓶颈带宽并继续调优' \
+      'manual|手动输入其他瓶颈带宽' \
+      'cancel|取消'
+    case "$choice" in
+      measured) ;;
+      manual)
+        LOCAL_MBPS=$(prompt_uint "本地宽带（Mbps）" "${LOCAL_MBPS:-$IPERF3_MBPS}" 1 100000) || return 0
+        SERVER_MBPS=$(prompt_uint "服务器端口（Mbps）" "${SERVER_MBPS:-$LOCAL_MBPS}" 1 100000) || return 0
+        quick_setup
+        return 0
+        ;;
+      cancel) info "已取消"; return 0 ;;
+    esac
+  fi
+  if [[ -n "$LOCAL_MBPS" || -n "$SERVER_MBPS" ]]; then
+    warn "将使用实测单线程吞吐 ${IPERF3_MBPS} Mbps 覆盖先前指定的带宽参数"
+  fi
+  LOCAL_MBPS=$IPERF3_MBPS
+  SERVER_MBPS=$IPERF3_MBPS
+  info "实测值是当前条件下观察到的吞吐，不等于线路容量；后续可用 --mbps 改回已知容量"
+  quick_setup
+}
+
 wizard() {
   is_interactive || die "wizard 为交互式向导；非交互一键优化请使用：auto 或 quick --yes（详见 --help）"
   require_root
   reset_session_defaults
   say "${C_BOLD}TCP 性能调优向导 v${VERSION}${C_RESET}"
   say "默认：BBR + FQ + 不整形；直接按回车即可采用默认值。"
-  say "带宽请填【可信的瓶颈容量】，可参考同端点多连接测速结果。"
-  say "不要把当前偏低的单线程速度或零重传时的速率当作容量上限。"
+  say "带宽优先填【可信的瓶颈容量】，可参考同端点多连接测速结果。"
+  say "若选 iperf3 单线程实测，它只是当前条件下的吞吐基准，不一定等于线路容量。"
   say "整形模式按此值限制出口；不整形模式用它计算缓冲，不限速。"
   say
-  LOCAL_MBPS=$(prompt_uint "本地宽带（Mbps）" "1000" 1 100000)
-  SERVER_MBPS=$(prompt_uint "服务器端口（Mbps）" "1000" 1 100000)
+  choose_bandwidth_source || return 0
   choose_rtt || return 0
   MEMORY_MIB=$(prompt_memory)
   [[ "$MEMORY_MIB" == "0" ]] && MEMORY_MIB=$(detect_memory_mib)
@@ -1059,6 +1397,7 @@ wizard() {
   choose_shape
   CURVE=$(prompt_curve)
   choose_max_buffer
+  if [[ "$QDISC_REQUEST" == fq || "$QDISC_REQUEST" == auto ]]; then choose_fq_maxrate; fi
   IFACE=$(prompt_default "出口网卡（auto=自动）" "auto")
   choose_option TUNE_RPS "多核网络处理 RPS/RFS（systemd 环境支持开机重放）" 1 \
     'auto|单 RX 队列且多核时自动开启（推荐）' \
@@ -1100,7 +1439,7 @@ review_and_apply() {
       'mode|更换调优模式' \
       'link|修改带宽或 RTT' \
       'back|返回 / 取消' \
-      'tuning|单独调整队列 / 拥塞控制 / 整形 / 缓冲上限'
+      'tuning|单独调整队列 / 拥塞控制 / 整形 / 缓冲上限 / FQ pacing'
     case "$choice" in
       apply)
         if (( DRY_RUN )); then info "预览结束，未作修改"; return 0; fi
@@ -1110,8 +1449,7 @@ review_and_apply() {
       details) saved_verbose=$VERBOSE; VERBOSE=1; preview_config; VERBOSE=$saved_verbose ;;
       mode) choose_mode ;;
       link)
-        LOCAL_MBPS=$(prompt_uint "本地宽带（Mbps）" "$LOCAL_MBPS" 1 100000)
-        SERVER_MBPS=$(prompt_uint "服务器端口（Mbps）" "$SERVER_MBPS" 1 100000)
+        choose_bandwidth_source || return 0
         choose_rtt || return 0 ;;
       tuning) choose_tuning ;;
       back) info "已取消"; return 0 ;;
@@ -1145,11 +1483,11 @@ validate_cli_install() {
 }
 
 install_cli() {
-  require_root
   local source_file tmp
   validate_cli_install
   source_file=$(script_file)
   if (( DRY_RUN )); then info "预览：将安装命令到 $CLI_FILE；未作修改"; return 0; fi
+  require_root
   if [[ "$source_file" -ef "$CLI_FILE" ]]; then ok "tcp-tune 命令已是当前脚本"; return 0; fi
   install -d -m 0755 "$(dirname "$CLI_FILE")"
   tmp=$(mktemp "${CLI_FILE}.XXXXXX")
@@ -1179,9 +1517,8 @@ quick_setup() {
   local bandwidth
   if [[ -z "$LOCAL_MBPS" && -z "$SERVER_MBPS" ]]; then
     if is_interactive && (( ! DRY_RUN )); then
-      say "快速优化：填写实际瓶颈带宽；默认 BBR + FQ + 不整形。"
-      bandwidth=$(prompt_uint "瓶颈带宽（Mbps，填实测容量）" 1000 1 100000)
-      LOCAL_MBPS=$bandwidth; SERVER_MBPS=$bandwidth
+      say "快速优化：选择瓶颈带宽来源；默认 BBR + FQ + 不整形。"
+      choose_bandwidth_source || return 0
     else
       bandwidth=$(detect_default_bandwidth_mbps)
       LOCAL_MBPS=$bandwidth; SERVER_MBPS=$bandwidth
@@ -1207,6 +1544,12 @@ quick_setup() {
     measure_rtt "$RTT_HOST" || die "RTT 测试失败；可改用 --rtt-line telecom、--rtt-host 目标 或 --rtt-ms 实测值重试；未修改网络"
   fi
   if is_interactive && (( ! DRY_RUN && ! TUNING_EXPLICIT )); then choose_mode; fi
+  # 交互式 quick / iperf3：进入统一的选项复核菜单（可继续改带宽/模式/高级项），
+  # 与 wizard 的 review_and_apply 流程保持一致；setup 仍需保留安装 CLI 的确认路径。
+  if is_interactive && (( ! DRY_RUN )) && [[ "$ACTION" != setup ]]; then
+    review_and_apply
+    return 0
+  fi
   prepare_plan
   preview_config
   if (( DRY_RUN )); then info "预览结束，未安装命令、未修改网络或配置"; return 0; fi
@@ -1234,7 +1577,8 @@ main_menu() {
     say '  6) 单独测试 RTT（选择线路）'
     say '  7) 切换调优模式'
     say '  8) 快速优化（推荐：带宽、RTT、模式）'
-    say '  9) 单独调整队列 / 拥塞控制 / 整形 / 缓冲上限'
+    say '  9) 单独调整队列 / 拥塞控制 / 整形 / 缓冲上限 / FQ pacing'
+    say ' 10) iperf3 单线程测速并据此调优（家中客户端配合）'
     say '  0) 退出'
     read -r -p '请选择 [8]: ' choice || return 0
     choice=${choice#"${choice%%[![:space:]]*}"}
@@ -1254,6 +1598,7 @@ main_menu() {
         require_root
         if load_link_settings; then load_tuning_settings; choose_tuning; review_and_apply
         else info "尚无已应用的链路参数，请先进行快速优化或完整向导"; fi ;;
+      10) ACTION=iperf3; reset_session_defaults; iperf3_tune ;;
       0) info "已退出"; return 0 ;;
       *) warn "无效选项：$choice" ;;
     esac
@@ -1312,9 +1657,10 @@ select_qdisc() {
 calculate() {
   local bottleneck recv_factor send_factor profile_backlog socket_floor
   local profile_recv_cap profile_send_cap tier_recv_cap tier_send_cap recv_mem_cap send_mem_cap
-  local recv_min send_min user_cap_bytes shape_auto cpu_shape_cap qdisc_mem_cap tsq_target tsq_min tsq_max
+  local recv_min send_min user_cap_bytes shape_auto cpu_shape_cap qdisc_mem_cap tsq_target tsq_min tsq_max _cap_var
   # 向导/应用可能重复计算；不能残留上一次 adapt 模式。
   ADAPT=0
+  FQ_MAXRATE_KBIT=""
   bottleneck=$(min "$LOCAL_MBPS" "$SERVER_MBPS")
   BDP_BYTES=$((bottleneck * RTT_MS * 125))
 
@@ -1359,7 +1705,6 @@ calculate() {
 
   RECV_TARGET_BYTES=$((BDP_BYTES * recv_factor / 100))
   SEND_TARGET_BYTES=$((BDP_BYTES * send_factor / 100))
-  BUFFER_TARGET_BYTES=$RECV_TARGET_BYTES
 
   # ── 内存分档与全局 tcp_mem 模型 ───────────────────────────────
   if (( MEMORY_MIB < 768 )); then
@@ -1430,7 +1775,6 @@ calculate() {
   RECV_BUFFER_BYTES=$(clamp "$RECV_BUFFER_BYTES" "$recv_min" "$recv_mem_cap")
   SEND_BUFFER_BYTES=$(clamp "$SEND_BUFFER_BYTES" "$send_min" "$send_mem_cap")
   SEND_BUFFER_BYTES=$(min "$SEND_BUFFER_BYTES" "$RECV_BUFFER_BYTES")
-  BUFFER_BYTES=$RECV_BUFFER_BYTES
 
   # 初始 TCP 缓冲（tcp_rmem/tcp_wmem 中间值）按内存与场景保守分档：
   # 保留 tcp_moderate_rcvbuf=1 自动调节，避免初始缓冲过大引起新建连接突发或高并发内存压力。
@@ -1483,6 +1827,10 @@ calculate() {
   FQ_FLOW_LIMIT=$((100 + CURVE_STEP * 20))
   FQ_QUANTUM=$((MTU * 2))
   FQ_INITIAL_QUANTUM=$((MTU * (10 + CURVE_STEP / 3)))
+  # fq 默认只有 1024 个哈希桶；晚高峰/代理节点并发流多时碰撞会让多个 socket
+  # 共享同一个 pacing 流状态。按连接队列规模放大到 2 的幂（上限 16384）。
+  FQ_BUCKETS=1024
+  while (( FQ_BUCKETS < BACKLOG && FQ_BUCKETS < 16384 )); do FQ_BUCKETS=$((FQ_BUCKETS * 2)); done
   # FQ-PIE 流表：旧版固定 1024，实测高并发代理下几乎每个包都在新建流（刷表），
   # 使每流状态（target/deficit）被反复重建，PIE 的公平性与抑抖基本失效。
   if [[ "$FQ_PIE_FLOWS_REQUEST" == auto ]]; then
@@ -1559,6 +1907,20 @@ calculate() {
   if (( TCP_LIMIT_OUTPUT_BYTES < 131072 )); then TCP_LIMIT_OUTPUT_BYTES=131072; fi
   select_congestion_control
   select_qdisc
+  # fq 的 maxrate 是“每流”pacing 上限，不是整机整形：BBR 在 Startup/探测阶段
+  # 会按 2.77× / 1.25× 估计带宽发送，若超过端口/云厂商 policer 硬上限就会被丢包
+  # 并触发重传。把它压到瓶颈带宽的 96%，用本机 fq 排队替代外部随机丢包。
+  if [[ "$QDISC" == fq && "$FQ_MAXRATE_REQUEST" != off ]] \
+    && { [[ "$CC" == bbr ]] || [[ "$FQ_MAXRATE_REQUEST" != auto ]]; }; then
+    if [[ "$FQ_MAXRATE_REQUEST" == auto ]]; then
+      FQ_MAXRATE_KBIT=$((bottleneck * 960))
+    else
+      FQ_MAXRATE_KBIT=$((FQ_MAXRATE_REQUEST * 1000))
+    fi
+    # TCA_FQ_FLOW_MAX_RATE 是 u32 字节/秒（约 34.36 Gbps）；更高会被截断。
+    local fq_max_kbit=34359738
+    if (( FQ_MAXRATE_KBIT > fq_max_kbit )); then FQ_MAXRATE_KBIT=$fq_max_kbit; fi
+  fi
 }
 
 adapt_netdev_budget_usecs() {
@@ -1583,10 +1945,11 @@ adapt_netdev_budget_usecs() {
 }
 
 human_bytes() {
-  local n=$1
+  local n=${1:-0}
   if ((n >= 1073741824)); then printf '%d.%02d GiB' "$((n/1073741824))" "$(((n%1073741824)*100/1073741824))"
   elif ((n >= 1048576)); then printf '%d.%02d MiB' "$((n/1048576))" "$(((n%1048576)*100/1048576))"
-  else printf '%d KiB' "$((n/1024))"; fi
+  elif ((n >= 1024)); then printf '%d KiB' "$((n/1024))"
+  else printf '%d B' "$n"; fi
 }
 
 should_enable_rps() {
@@ -1607,9 +1970,12 @@ cpu_mask() {
 build_qdisc_args() {
   case "$QDISC" in
     fq)
-      # FQ 的不限速哨兵是 UINT32_MAX 字节/秒；tc 的 maxrate 接收速率数值，
-      # 不能套用 CAKE 的 unlimited 标志。显式写入以清除旧的每流限速。
-      QDISC_ARGS=(fq limit "$FQ_LIMIT" flow_limit "$FQ_FLOW_LIMIT" quantum "$FQ_QUANTUM" initial_quantum "$FQ_INITIAL_QUANTUM" pacing maxrate 34359738360bit)
+      # fq maxrate 是「每流」pacing 上限，不是整机整形。auto 默认压到瓶颈 96%，
+      # 让 BBR 的 2.77×/1.25× 探测突发先在本机 fq 排队，避免撞端口/云厂商 policer
+      # 被随机丢包；off 时写 UINT32_MAX 哨兵（也是 tc 的 unlimited 表示）。
+      local fq_maxrate="34359738360bit"
+      [[ -z "$FQ_MAXRATE_KBIT" ]] || fq_maxrate="${FQ_MAXRATE_KBIT}kbit"
+      QDISC_ARGS=(fq limit "$FQ_LIMIT" flow_limit "$FQ_FLOW_LIMIT" quantum "$FQ_QUANTUM" initial_quantum "$FQ_INITIAL_QUANTUM" buckets "$FQ_BUCKETS" pacing maxrate "$fq_maxrate")
       ;;
     fq_pie)
       # flows 无法用 replace 修改（实测报 "Number of flows cannot be changed"），
@@ -1644,7 +2010,7 @@ emit_config() {
   cat <<EOF
 # Managed by tcp-tune.sh v${VERSION}
 # Inputs: local=${LOCAL_MBPS}Mbps server=${SERVER_MBPS}Mbps rtt=${RTT_MS}ms memory=${MEMORY_MIB}MiB
-# RTT source: ${RTT_SOURCE}; target=${RTT_HOST:-manual}; average=${RTT_AVG_MS:-n/a}ms
+# RTT source: ${RTT_SOURCE}; target=${RTT_HOST:-manual}; average=${RTT_AVG_MS:-n/a}${RTT_AVG_MS:+ms}
 # Profile: ${PROFILE}; buffer/queue factor=${CURVE}; qdisc=${QDISC}; calculated BDP=${BDP_BYTES} bytes
 
 # Queue discipline and congestion control
@@ -1704,7 +2070,8 @@ emit_setting() {
 
 preview_config() {
   build_qdisc_args
-  local shape_text rps_text
+  local shape_text rps_text bottleneck
+  bottleneck=$(min "$LOCAL_MBPS" "$SERVER_MBPS")
   should_enable_rps && rps_text="开（$RPS_ENTRIES 流）" || rps_text="关"
   if [[ "$QDISC" != cake ]]; then
     shape_text="关闭（$QDISC 不整形）"
@@ -1720,9 +2087,9 @@ preview_config() {
 
   say
   say "${C_BOLD}优化方案${C_RESET}"
-  say "  • 链路：$(min "$LOCAL_MBPS" "$SERVER_MBPS") Mbps，RTT ${RTT_MS} ms，BDP $(human_bytes "$BDP_BYTES")"
+  say "  • 链路：$bottleneck Mbps，RTT ${RTT_MS} ms，BDP $(human_bytes "$BDP_BYTES")"
   if [[ "$RTT_SOURCE" == ping ]]; then
-    say "  • RTT 来源：$(rtt_target_label)，平均 ${RTT_AVG_MS} ms，成功 ${RTT_RECEIVED}/5，丢包 ${RTT_LOSS_PCT}%"
+    say "  • RTT 来源：$(rtt_target_label)，平均 ${RTT_AVG_MS} ms，抖动 ${RTT_JITTER_MS} ms，成功 ${RTT_RECEIVED}/5，丢包 ${RTT_LOSS_PCT}%"
   elif [[ "$RTT_SOURCE" == saved ]]; then
     say "  • RTT 来源：复用上次保存的 ${RTT_MS} ms"
   elif [[ "$RTT_SOURCE" == default ]]; then
@@ -1732,6 +2099,20 @@ preview_config() {
   fi
   say "  • 算法：$CC + $QDISC（$PROFILE，缓冲/队列倍率 $CURVE）"
   say "  • 整形：$shape_text"
+  if [[ "$QDISC" == fq ]]; then
+    if [[ -n "$FQ_MAXRATE_KBIT" ]]; then
+      local fq_cap_pct=$(( FQ_MAXRATE_KBIT * 100 / (bottleneck * 1000) ))
+      if (( FQ_MAXRATE_KBIT > bottleneck * 1000 )); then
+        say "  • FQ 每流 pacing 上限：$((FQ_MAXRATE_KBIT / 1000)) Mbps（瓶颈的 ${fq_cap_pct}%，高于瓶颈，不能抑制 policer 过冲）"
+      else
+        say "  • FQ 每流 pacing 上限：$((FQ_MAXRATE_KBIT / 1000)) Mbps（瓶颈的 ${fq_cap_pct}%，$FQ_BUCKETS 桶；在本机平滑 BBR 突发，避免撞 policer）"
+      fi
+    elif [[ "$CC" != bbr && "$FQ_MAXRATE_REQUEST" == auto ]]; then
+      say "  • FQ 每流 pacing 上限：未启用（auto 仅在 BBR 下生效，当前 $CC；$FQ_BUCKETS 桶）"
+    else
+      say "  • FQ 每流 pacing 上限：off（unlimited，$FQ_BUCKETS 桶）"
+    fi
+  fi
   say "  • 缓冲上限：接收 $(human_bytes "$RECV_BUFFER_BYTES") / 发送 $(human_bytes "$SEND_BUFFER_BYTES")（初始 $(human_bytes "$RECV_DEFAULT_BYTES") / $(human_bytes "$SEND_DEFAULT_BYTES")，TSQ $(human_bytes "$TCP_LIMIT_OUTPUT_BYTES")）"
   say "  • 全局 tcp_mem：低 $(human_bytes "$TCP_MEM_LOW_BYTES") / 压力 $(human_bytes "$TCP_MEM_HIGH_BYTES") / 上限 $(human_bytes "$TCP_MEM_MAX_BYTES")"
   if (( RECV_BUFFER_BYTES < RECV_TARGET_BYTES && BDP_BYTES > 0 )); then
@@ -1888,7 +2269,7 @@ audit_sysctl_sources() {
     done
     ((ABSORB_ORPHANS)) || warn "  用 --absorb-orphans 可把它们并入本工具配置（预览会先展示全部内容）"
   else
-    ok "未发现“存在但不会生效”的 sysctl 文件"
+    ok "未发现「存在但不会生效」的 sysctl 文件"
   fi
   if ((${#CONFLICTS[@]})); then
     local entry cfile cbase after_own=0
@@ -1982,7 +2363,8 @@ collect_orphans() {
         vm.panic_on_oom|vm.overcommit_memory)
           ORPHAN_SKIPPED+=("$k"); keys="${keys}${k}|"; continue ;;
       esac
-      if [[ ! -v "inherited[$k]" ]]; then order+=("$k"); fi
+      # 用参数展开判断关联数组键是否存在（不依赖 Bash 4.2 才有的 [[ -v ]]）。
+      if [[ -z "${inherited[$k]+_}" ]]; then order+=("$k"); fi
       inherited[$k]=$line
     done < "$f"
   done
@@ -2294,7 +2676,7 @@ qdisc_restore_options() {
         value=${words[0]}; words=("${words[@]:1}")
         [[ "$value" =~ ^[a-zA-Z0-9.,/%:-]+$ ]] || return 1
         result+=("$token" "$value") ;;
-      pacing|nopacing|horizon_drop|horizon_cap|ecn|noecn|bytemode|nobytemode|dq_rate_estimator|no_dq_rate_estimator|unlimited|autorate-ingress|besteffort|diffserv3|diffserv4|diffserv8|flowblind|flows|srchost|dsthost|hosts|dual-srchost|dual-dsthost|triple-isolate|nat|nonat|wash|nowash|ack-filter|ack-filter-aggressive|no-ack-filter|split-gso|no-split-gso|raw|atm|noatm|ptm|conservative|ingress|egress|ethernet|via-ethernet)
+      pacing|nopacing|horizon_drop|horizon_cap|ecn|noecn|bytemode|nobytemode|dq_rate_estimator|no_dq_rate_estimator|unlimited|autorate-ingress|besteffort|diffserv3|diffserv4|diffserv8|flowblind|srchost|dsthost|hosts|dual-srchost|dual-dsthost|triple-isolate|nat|nonat|wash|nowash|ack-filter|ack-filter-aggressive|no-ack-filter|split-gso|no-split-gso|raw|atm|noatm|ptm|conservative|ingress|egress|ethernet|via-ethernet)
         result+=("$token") ;;
       *) return 1 ;;
     esac
@@ -3049,7 +3431,7 @@ extract_iface_from_file() {
 }
 
 detect_uninstall_interfaces() {
-  local baseline_dir=${1:-} cand file existing
+  local baseline_dir=${1:-} cand file
   UNINSTALL_IFACES=()
   add_uninstall_iface() {
     local name=$1 item
@@ -3293,7 +3675,11 @@ fallback_uninstall() {
     done
   done
   warn "因缺少首次基线，实时内存/TCP sysctl 无法逐项还原到调优前原值；未被其他 sysctl.d 覆盖的项将在重启后恢复内核默认"
-  (( failed == 0 ))
+  if (( failed == 0 && partial == 0 )); then
+    return 0
+  fi
+  warn "有项目未能自动清理或已被跳过；备份已保留，请按上方提示手动处理后重试"
+  return 1
 }
 
 verify_uninstall_result() {
@@ -3461,11 +3847,14 @@ uninstall_config() {
 }
 
 summarize_tcp_windows() {
-  # ss -Htinm 每条连接分两行输出：第一行为状态与端点，第二行为 TCP 内部信息。
+  # ss -Htinm 每条连接分两行输出：第一行为端点（带 state 过滤且 -H 时为 4 列，
+  # State 列被省略；未过滤时为 5 列），第二行为 TCP 内部信息。
   # 窗口/时延都是瞬时快照；仅提示发送数据连接，不将其当作测速结果。
   LC_ALL=C awk '
     !/^[[:space:]]/ {
-      conn = (NF >= 5) ? ($4 " -> " $5) : ""
+      if (NF >= 5) conn = $4 " -> " $5
+      else if (NF >= 4) conn = $3 " -> " $4
+      else conn = ""
       next
     }
     {
@@ -3588,7 +3977,7 @@ status() {
     if [[ "$qline" == *cake* ]]; then
       [[ "$qline" == *bandwidth* && "$qline" != *'bandwidth unlimited'* ]] && ok "整形已生效（cake bandwidth）" || warn "cake 未设限速（unlimited）= 实际没有整形"
     fi
-    qstat=$(printf '%s\n' "$tc_snapshot" | grep -m1 'dropped' || true)
+    qstat=$(grep -m1 'dropped' <<< "$tc_snapshot" || true)
     [[ -n "$qstat" ]] && printf '  %-18s %s\n' "qdisc 丢/超限" "$(sed -n 's/.*(dropped \([0-9]*\), overlimits \([0-9]*\).*/\1 \/ \2/p' <<<"$qstat")"
   fi
 
@@ -3700,14 +4089,18 @@ main() {
   if (( UNINSTALL_REMOVE_CLI || UNINSTALL_PURGE )); then
     [[ "$ACTION" == uninstall ]] || die "--remove-cli / --purge 仅用于 uninstall"
   fi
+  if [[ -n "$IPERF3_RESULT_FILE" && "$ACTION" != iperf3 ]]; then
+    die "--iperf3-result 仅用于 iperf3 子命令"
+  fi
   if (( DRY_RUN )); then
-    case "$ACTION" in preview|apply|switch|quick|setup|install|wizard|uninstall) ;; *) die "--dry-run 仅用于方案预览、安装预览或卸载预览" ;; esac
+    case "$ACTION" in preview|apply|switch|quick|setup|install|wizard|uninstall|iperf3) ;; *) die "--dry-run 仅用于方案预览、安装预览或卸载预览" ;; esac
   fi
   resolve_rtt_args
   require_linux
   [[ -n "$MEMORY_MIB" ]] || MEMORY_MIB=$(detect_memory_mib)
   case "$ACTION" in
     quick|setup) quick_setup ;;
+    iperf3) iperf3_tune ;;
     install)
       if (( DRY_RUN )) || confirm "安装 / 更新 tcp-tune 命令？（不修改网络）"; then install_cli; else info "已取消"; fi
       ;;
