@@ -13,7 +13,7 @@ shells/
 │   ├── status.sh                   # ServerStatus-Rust 管理脚本 (v1.7.6)
 │   └── archive/                    # 历史版本 (v1.7.3, v1.7.5)
 └── tcp-tune/
-    ├── tcp-tune.sh                 # Linux TCP/qdisc 完整调优工具 (v3.9.0)
+    ├── tcp-tune.sh                 # Linux TCP/qdisc 完整调优工具 (v3.9.1)
     ├── tcp-tune-lite.sh            # 轻量版 TCP 调优 + 高丢包链路加固 (v1.3.0)
     ├── tcp-tune-vless.sh           # VLESS 代理节点安全自适应调优 (v3.3.0)
     ├── tcp-tune-cleanup.sh         # 旧版 tcp-tune 独立清理工具 (v1.0.1)
@@ -26,7 +26,7 @@ shells/
 | --- | --- | --- | --- |
 | `remnawave` | `install_remnawave.sh` | - | Debian/Ubuntu 自动安装 Docker 并部署 `remnawave-node` |
 | `serverstatus` | `status.sh` | v1.7.6 | ServerStatus-Rust 服务端/客户端安装、配置、升级、备份与恢复 |
-| `tcp-tune` | `tcp-tune.sh` | v3.9.0 | 吞吐导向的完整 TCP/qdisc 调优助手（BBR/FQ/CAKE/自适应整形/诊断/回滚） |
+| `tcp-tune` | `tcp-tune.sh` | v3.9.1 | 吞吐导向的完整 TCP/qdisc 调优助手（BBR/FQ/CAKE/自适应整形/诊断/回滚） |
 | `tcp-tune` | `tcp-tune-lite.sh` | v1.3.0 | 轻量版调优：BBR + FQ + BDP 缓冲上限 + 高丢包/高延迟代理链路加固 |
 | `tcp-tune` | `tcp-tune-vless.sh` | v3.3.0 | 面向 VLESS/TCP 代理节点的安全自适应调优脚本 |
 | `tcp-tune` | `tcp-tune-cleanup.sh` | v1.0.1 | 独立清理旧版 `tcp-tune` 配置、systemd 服务与备份残留 |
@@ -70,7 +70,7 @@ bash status.sh -un -c             # 卸载 Client
 
 ### 3. TCP 网络调优 (`tcp-tune/`)
 
-#### 完整版 (`tcp-tune.sh`, v3.9.0)
+#### 完整版 (`tcp-tune.sh`, v3.9.1)
 
 适合需要完整菜单、多模式切换（`throughput` / `balanced` / `latency` / `cake` / `adaptive`）、连接诊断及回滚能力的服务器。
 
@@ -79,6 +79,8 @@ v3.7.0 的 BBR + FQ 模式默认给 fq 加上每流 pacing 上限（`auto` = 瓶
 v3.8.0 新增 `iperf3` 子命令：服务端临时启动 iperf3 server，打印家中客户端的测速命令并读取 JSON 结果；向导和快速优化也支持在“手动输入 / iperf3 实测”中选择带宽来源。
 
 v3.9.0 将 iperf3 改为**多线程测容量 + 单线程测单流**两阶段：先用 `-P 8 -R`（`--iperf3-streams` 可调）求带宽容量，再用 `-P 1 -R` 作单流基准，按多线程容量重算 BDP/缓冲/FQ pacing；当单线程/多线程低于 80% 时自动将 `CURVE` 提高到 1.0 优先单流窗口（显式 `--curve` 不会被覆盖）。
+
+v3.9.1 在交互流程中增加 iperf3 测试方式选择：可以选“仅单线程”（一轮完成），或“单线程 + 多线程”（默认，多线程测容量后单线程测单流）；非交互可用 `--iperf3-mode single|both` 指定。
 
 ```bash
 # 远程管道非交互一键优化（无需先下载文件）

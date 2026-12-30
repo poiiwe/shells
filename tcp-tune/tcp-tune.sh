@@ -10,6 +10,11 @@
 #   - 新增按内存容量分档的单连接上限（≤512M:16/12MiB、1G:32/24MiB、2G:48/36MiB、4G:64/48MiB、8G+:96/64MiB），并适度收紧全局 tcp_mem 占用。
 #   - 新增 `--max-buffer-mib N`（或 `auto`），支持在重度限速/丢包线路上显式手动封顶单连接缓冲（如 24 或 32 MiB）。
 #   - 收紧 `sch_fq` 初始突发量子（`initial_quantum` 由 24×MTU 降至 10~13×MTU）与单流包队列上限，减少新流起速突发丢包；非交互零参数 `auto` 默认带宽由 1000 Mbps 下调至更稳健的 500 Mbps。
+# v3.9.1:
+# · iperf3 交互流程增加测试方式选择：
+#   - 可选「仅单线程」（-P 1，一轮完成）或「单线程 + 多线程」（-P 8 测容量再 -P 1 测单流，默认）；
+#   - both 模式沿用多线程容量/单线程基准；仅单线程模式明确提示并用单线程吞吐作为带宽输入；
+#   - 新增 `--iperf3-mode both|single` 供非交互/脚本默认选择（交互时仍会询问，默认沿用该值）。
 # v3.9.0:
 # · 单线程 iperf3 不再被当作“带宽上限”：改为多线程测容量 + 单线程测单流可达速度：
 #   - `iperf3` 子命令依次用 `-P 8`（--iperf3-streams 2-64 可调）和 `-P 1` 做两轮 -R 测速；
@@ -108,7 +113,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2) ))
   exit 1
 fi
 
-VERSION="3.9.0"
+VERSION="3.9.1"
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 CLI_FILE="/usr/local/sbin/tcp-tune"
 CONFIG_FILE="/etc/sysctl.d/99-tcp-tune.conf"
@@ -162,6 +167,7 @@ IPERF3_HOST=""
 IPERF3_WAIT="180"
 IPERF3_RESULT_FILES=()
 IPERF3_STREAMS="8"
+IPERF3_MODE="both"
 IPERF3_MBPS=""
 IPERF3_MULTI_BPS=""
 IPERF3_MULTI_MBPS=""
@@ -472,6 +478,7 @@ usage() {
     --iperf3-host HOST       仅用于 iperf3：客户端命令显示的服务器地址（NAT 后请填公网 IP）
     --iperf3-wait N          仅用于 iperf3：等待客户端连接的最长秒数（默认 180，5-3600）
     --iperf3-streams N       仅用于 iperf3：多线程容量测试并发流数（默认 8，2-64）
+    --iperf3-mode MODE       仅用于 iperf3：both（默认，单线程+多线程）| single（仅单线程）
     --iperf3-result FILE     仅用于 iperf3：读取已有 `iperf3 -J` 结果（可重复给多线程/单线程各一份）
 
   【运行控制】
@@ -559,12 +566,14 @@ usage() {
      sudo bash tcp-tune.sh uninstall --purge --yes
 
   7. 用家中 iperf3 多线程 + 单线程实测调优
-     # 服务端依次启动两次临时 iperf3 server：先 8 线程测容量，再 1 线程测单流
+     # 交互中可选：单线程 + 多线程（推荐），或仅单线程
+     # both 会依次启动两次临时 iperf3 server：先 8 线程测容量，再 1 线程测单流
      sudo bash tcp-tune.sh iperf3 --iperf3-port 5201
      # 按提示先后执行（-R 让服务端发送，正好测试 BBR+FQ 的发送方向）：
      #   iperf3 -c <服务器公网IP> -p 5201 -t 10 -P 8 -R   # 多线程测容量
      #   iperf3 -c <服务器公网IP> -p 5201 -t 10 -P 1 -R   # 单线程看单流
      # 脚本用多线程容量重算带宽/BDP/缓冲；单线程值用于评估单流利用率
+     # 仅单线程：sudo bash tcp-tune.sh iperf3 --iperf3-mode single
      # 如已有 JSON（可各给一份），可用 --iperf3-result FILE 重复指定：
      sudo bash tcp-tune.sh iperf3 --iperf3-result multi.json \
        --iperf3-result single.json --yes
@@ -579,7 +588,8 @@ usage() {
   • TCP 缓冲与抗重传保护：接收与发送上限分离计算（发送侧略严于接收侧，默认 streaming 约 2.2×/1.7× BDP，
     封顶 64/48 MiB 并受内存分档约束），防止在 DMIT 等端口限速（Policer）线路上因窗口过大引发 BBR 突发丢包
     与高重传；仍偏高时可用 --max-buffer-mib 24（或 32）进一步收紧，或填客户端实际可用下载带宽。
-  • iperf3 实测调优：`iperf3` 子命令先起 `iperf3 -s --one-off -J` 等 `-P 8 -R` 多线程测速，
+  • iperf3 实测调优：交互中可选「仅单线程」或「单线程 + 多线程」（--iperf3-mode single|both）。
+    both 模式先起 `iperf3 -s --one-off -J` 等 `-P 8 -R` 多线程测速，
     再起一次等 `-P 1 -R` 单线程测速；用多线程吞吐（两者取大）作为带宽容量重算 BDP/缓冲/FQ pacing，
     单线程值作为单流基准。单线程/多线程 < 80% 且未显式 --curve 时，自动把 CURVE 提到 1.0 优先单流窗口。
     `--iperf3-result` 可重复给多线程/单线程各一份 JSON。实测吞吐只代表当时路径条件下的能力
@@ -633,7 +643,7 @@ align_down() {
 
 option_takes_value() {
   case "$1" in
-    --mbps|--bandwidth-mbps|--local-mbps|--server-mbps|--rtt-ms|--rtt-host|--rtt-line|--memory-mib|--max-buffer-mib|--profile|--mode|--qdisc|--cc|--role|--interface|--curve|--cake-rate-mbps|--shape|--retrans-policy|--fq-pie-flows|--fq-maxrate-mbps|--rps|--test-port|--iperf3-port|--iperf3-host|--iperf3-wait|--iperf3-streams|--iperf3-result)
+    --mbps|--bandwidth-mbps|--local-mbps|--server-mbps|--rtt-ms|--rtt-host|--rtt-line|--memory-mib|--max-buffer-mib|--profile|--mode|--qdisc|--cc|--role|--interface|--curve|--cake-rate-mbps|--shape|--retrans-policy|--fq-pie-flows|--fq-maxrate-mbps|--rps|--test-port|--iperf3-port|--iperf3-host|--iperf3-wait|--iperf3-streams|--iperf3-mode|--iperf3-result)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -702,6 +712,7 @@ parse_args() {
       --iperf3-host)     [[ $# -ge 2 ]] || die "$1 缺少地址"; IPERF3_HOST=$2; shift 2 ;;
       --iperf3-wait)     [[ $# -ge 2 ]] || die "$1 缺少秒数"; is_uint "$2" || die "--iperf3-wait 必须是 5-3600 的秒数"; IPERF3_WAIT=$(norm_uint "$2"); (( IPERF3_WAIT >= 5 && IPERF3_WAIT <= 3600 )) || die "--iperf3-wait 必须是 5-3600 的秒数"; shift 2 ;;
       --iperf3-streams)  [[ $# -ge 2 ]] || die "$1 缺少数值"; is_uint "$2" || die "--iperf3-streams 必须是 2-64"; IPERF3_STREAMS=$(norm_uint "$2"); (( IPERF3_STREAMS >= 2 && IPERF3_STREAMS <= 64 )) || die "--iperf3-streams 必须是 2-64"; shift 2 ;;
+      --iperf3-mode)     [[ $# -ge 2 ]] || die "$1 缺少模式"; case "$2" in both|single) IPERF3_MODE=$2 ;; *) die "--iperf3-mode 必须是 both 或 single" ;; esac; shift 2 ;;
       --iperf3-result)   [[ $# -ge 2 ]] || die "$1 缺少 JSON 文件路径"; IPERF3_RESULT_FILES+=("$2"); shift 2 ;;
       --resolve-conflicts) RESOLVE_CONFLICTS=1; AUTO_FLAG_SEEN=1; shift ;;
       --absorb-orphans)  ABSORB_ORPHANS=1; AUTO_FLAG_SEEN=1; shift ;;
@@ -1047,6 +1058,7 @@ iperf3_measure() {
   if ! is_uint "$IPERF3_PORT" || (( IPERF3_PORT > 65535 )); then die "--iperf3-port 必须是 1-65535 的端口"; fi
   if ! is_uint "$IPERF3_WAIT" || (( IPERF3_WAIT < 5 || IPERF3_WAIT > 3600 )); then die "--iperf3-wait 必须是 5-3600 的秒数"; fi
   if ! is_uint "$IPERF3_STREAMS" || (( IPERF3_STREAMS < 2 || IPERF3_STREAMS > 64 )); then die "--iperf3-streams 必须是 2-64"; fi
+  case "$IPERF3_MODE" in both|single) ;; *) die "--iperf3-mode 必须是 both 或 single" ;; esac
 
   IPERF3_MBPS=""
   IPERF3_MULTI_BPS=""; IPERF3_MULTI_MBPS=""
@@ -1075,19 +1087,29 @@ iperf3_measure() {
       fi
     done
   else
-    say "iperf3 实测分两步：先用 ${IPERF3_STREAMS} 线程测带宽瓶颈，再用 1 线程测单流可达速度。"
-    say "请按提示分两次执行客户端命令；两次都完成后再自动计算参数（Ctrl-C 可取消）。"
-    if ! iperf3_measure_live "$IPERF3_STREAMS" IPERF3_MULTI; then return 1; fi
-    iperf3_show_result IPERF3_MULTI "多线程实测"
-    if iperf3_measure_live 1 IPERF3_SINGLE; then
+    if [[ "$IPERF3_MODE" == single ]]; then
+      say "iperf3 实测：仅单线程（-P 1）。单线程吞吐会直接作为带宽输入，可能低于线路容量。"
+      if ! iperf3_measure_live 1 IPERF3_SINGLE; then return 1; fi
       iperf3_show_result IPERF3_SINGLE "单线程实测"
     else
-      warn "单线程基准未取得结果；继续使用多线程容量调优（不计算单线程利用率）"
+      say "iperf3 实测分两步：先用 ${IPERF3_STREAMS} 线程测带宽瓶颈，再用 1 线程测单流可达速度。"
+      say "请按提示分两次执行客户端命令；两次都完成后再自动计算参数（Ctrl-C 可取消）。"
+      if ! iperf3_measure_live "$IPERF3_STREAMS" IPERF3_MULTI; then return 1; fi
+      iperf3_show_result IPERF3_MULTI "多线程实测"
+      if iperf3_measure_live 1 IPERF3_SINGLE; then
+        iperf3_show_result IPERF3_SINGLE "单线程实测"
+      else
+        warn "单线程基准未取得结果；继续使用多线程容量调优（不计算单线程利用率）"
+      fi
     fi
   fi
 
   if [[ -z "$IPERF3_MULTI_MBPS" && -n "$IPERF3_SINGLE_MBPS" ]]; then
-    warn "只拿到单线程结果，无法确认带宽瓶颈；将按单线程吞吐作为带宽输入（建议补多线程结果）"
+    if [[ "$IPERF3_MODE" == single && ${#IPERF3_RESULT_FILES[@]} -eq 0 ]]; then
+      info "已选择仅单线程模式：按单线程吞吐作为带宽输入；需要更接近容量的估算时可选 both"
+    else
+      warn "只拿到单线程结果，无法确认带宽瓶颈；将按单线程吞吐作为带宽输入（建议补多线程结果）"
+    fi
   elif [[ -z "$IPERF3_MULTI_MBPS" && -z "$IPERF3_SINGLE_MBPS" ]]; then
     warn "没有可用的 iperf3 测试结果"
     return 1
@@ -1431,6 +1453,20 @@ choose_yes_no() {
   [[ "$result" == yes ]] && printf -v "$target" '%s' 1 || printf -v "$target" '%s' 0
 }
 
+choose_iperf3_mode() {
+  local choice default=1
+  [[ "$IPERF3_MODE" != single ]] || default=2
+  choose_option choice "iperf3 测试方式" "$default" \
+    'both|单线程 + 多线程（推荐：多线程测容量，单线程测单流）' \
+    'single|仅单线程（只需一轮，但可能低估带宽容量）'
+  IPERF3_MODE=$choice
+  if [[ "$IPERF3_MODE" == both ]]; then
+    info "将先测 ${IPERF3_STREAMS} 线程容量，再测 1 线程单流"
+  else
+    info "将只测 1 线程单流，按单线程吞吐作为带宽输入"
+  fi
+}
+
 choose_bandwidth_source() {
   local source
   while true; do
@@ -1448,6 +1484,9 @@ choose_bandwidth_source() {
           warn "未找到 iperf3；请先安装（apt install iperf3 / dnf install iperf3），或改用手动输入"
           continue
         fi
+        if is_interactive && (( ${#IPERF3_RESULT_FILES[@]} == 0 )); then
+          choose_iperf3_mode || return 1
+        fi
         if iperf3_measure; then
           LOCAL_MBPS=$IPERF3_MBPS; SERVER_MBPS=$IPERF3_MBPS
           info "已把 iperf3 实测容量 ${IPERF3_MBPS} Mbps 同时填入本地宽带与服务器端口"
@@ -1461,6 +1500,9 @@ choose_bandwidth_source() {
 
 iperf3_tune() {
   local choice
+  if is_interactive && (( ${#IPERF3_RESULT_FILES[@]} == 0 )); then
+    choose_iperf3_mode || return 0
+  fi
   iperf3_measure || die "iperf3 测速失败，未修改任何配置"
   if is_interactive; then
     choose_option choice "如何使用 iperf3 实测结果（${IPERF3_MBPS} Mbps）" 1 \
@@ -1483,7 +1525,11 @@ iperf3_tune() {
   fi
   LOCAL_MBPS=$IPERF3_MBPS
   SERVER_MBPS=$IPERF3_MBPS
-  info "容量取多线程/单线程中的较大实测值；后续可用 --mbps 改回已知线路容量"
+  if [[ -n "$IPERF3_MULTI_MBPS" ]]; then
+    info "容量取多线程/单线程中的较大实测值；后续可用 --mbps 改回已知线路容量"
+  else
+    info "当前按仅单线程实测值 ${IPERF3_MBPS} Mbps 作为带宽输入；后续可用 --mbps 改回已知线路容量"
+  fi
   quick_setup
 }
 
