@@ -10,6 +10,12 @@
 #   - 新增按内存容量分档的单连接上限（≤512M:16/12MiB、1G:32/24MiB、2G:48/36MiB、4G:64/48MiB、8G+:96/64MiB），并适度收紧全局 tcp_mem 占用。
 #   - 新增 `--max-buffer-mib N`（或 `auto`），支持在重度限速/丢包线路上显式手动封顶单连接缓冲（如 24 或 32 MiB）。
 #   - 收紧 `sch_fq` 初始突发量子（`initial_quantum` 由 24×MTU 降至 10~13×MTU）与单流包队列上限，减少新流起速突发丢包；非交互零参数 `auto` 默认带宽由 1000 Mbps 下调至更稳健的 500 Mbps。
+# v3.9.0:
+# · 单线程 iperf3 不再被当作“带宽上限”：改为多线程测容量 + 单线程测单流可达速度：
+#   - `iperf3` 子命令依次用 `-P 8`（--iperf3-streams 2-64 可调）和 `-P 1` 做两轮 -R 测速；
+#     多线程吞吐（或两者较大值）作为带宽容量重算 BDP/窗口/FQ pacing，单线程值只作单流基准。
+#   - 单线程/多线程低于 80% 且未显式 --curve 时，自动将缓冲/队列倍率 CURVE 提到 1.0 优先单流窗口。
+#   - `--iperf3-result FILE` 可重复指定；按 JSON 的 num_streams 自动归为多线程/单线程结果。
 # v3.8.0:
 # · 新增 iperf3 单线程实测调优与交互式带宽来源选择：
 #   - 新增 `iperf3` 子命令：服务端临时启动 `iperf3 -s --one-off -J`，打印家中客户端执行的
@@ -102,7 +108,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2) ))
   exit 1
 fi
 
-VERSION="3.8.0"
+VERSION="3.9.0"
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 CLI_FILE="/usr/local/sbin/tcp-tune"
 CONFIG_FILE="/etc/sysctl.d/99-tcp-tune.conf"
@@ -154,19 +160,28 @@ RTT_SOURCE="manual"
 IPERF3_PORT="5201"
 IPERF3_HOST=""
 IPERF3_WAIT="180"
-IPERF3_RESULT_FILE=""
-IPERF3_BPS=""
+IPERF3_RESULT_FILES=()
+IPERF3_STREAMS="8"
 IPERF3_MBPS=""
-IPERF3_RETRANS=""
-IPERF3_SECONDS=""
-IPERF3_STREAMS=""
-IPERF3_REVERSE=0
+IPERF3_MULTI_BPS=""
+IPERF3_MULTI_MBPS=""
+IPERF3_MULTI_RETRANS=""
+IPERF3_MULTI_SECONDS=""
+IPERF3_MULTI_STREAMS=""
+IPERF3_MULTI_REVERSE=0
+IPERF3_SINGLE_BPS=""
+IPERF3_SINGLE_MBPS=""
+IPERF3_SINGLE_RETRANS=""
+IPERF3_SINGLE_SECONDS=""
+IPERF3_SINGLE_STREAMS=""
+IPERF3_SINGLE_REVERSE=0
 MEMORY_MIB=""
 MAX_BUFFER_MIB=""
 PROFILE="streaming"
 CURVE="0.8"
 CURVE_STEP=8
 CURVE_PCT=80
+CURVE_EXPLICIT=0
 QDISC_REQUEST="fq"
 QDISC=""
 CC_REQUEST="bbr"
@@ -291,7 +306,7 @@ reset_session_defaults() {
   RTT_AVG_MS=""; RTT_JITTER_MS=""; RTT_RECEIVED=""; RTT_LOSS_PCT=""
   MEMORY_MIB=$(detect_memory_mib)
   MAX_BUFFER_MIB=""
-  CURVE="0.8"; CURVE_STEP=8; CURVE_PCT=80
+  CURVE="0.8"; CURVE_STEP=8; CURVE_PCT=80; CURVE_EXPLICIT=0
   ROLE="host"; IFACE="auto"
   TUNE_RPS="auto"; NIC_TUNE=0
   FQ_PIE_FLOWS_REQUEST="auto"; FQ_PIE_FLOWS=""
@@ -381,7 +396,7 @@ usage() {
     bash tcp-tune.sh status                       # 查看内核算法、缓冲、队列、重传率与持久化状态
     bash tcp-tune.sh diagnose [--test-port 端口]  # 测速期间运行：诊断窗口限制、缓冲与活动连接
     bash tcp-tune.sh rtt [--rtt-line|--rtt-host]  # 单独测量到移动/电信或自定义目标的 RTT
-    sudo bash tcp-tune.sh iperf3 [参数]            # 临时起 iperf3 服务端，按家中客户端单线程实测值调优
+    sudo bash tcp-tune.sh iperf3 [参数]            # 多线程+单线程 iperf3 实测，按数据调优
 
   【回滚与卸载】
     sudo bash tcp-tune.sh restore [--yes]         # 撤销最近一次应用，恢复上一份快照
@@ -456,7 +471,8 @@ usage() {
     --iperf3-port N          仅用于 iperf3：临时服务端端口（默认 5201，测完自动退出）
     --iperf3-host HOST       仅用于 iperf3：客户端命令显示的服务器地址（NAT 后请填公网 IP）
     --iperf3-wait N          仅用于 iperf3：等待客户端连接的最长秒数（默认 180，5-3600）
-    --iperf3-result FILE     仅用于 iperf3：直接读取已有 `iperf3 -J` 结果，不启动服务端
+    --iperf3-streams N       仅用于 iperf3：多线程容量测试并发流数（默认 8，2-64）
+    --iperf3-result FILE     仅用于 iperf3：读取已有 `iperf3 -J` 结果（可重复给多线程/单线程各一份）
 
   【运行控制】
     -y, --yes                跳过所有交互确认（非交互自动化执行必选，auto 子命令默认自带）
@@ -542,13 +558,16 @@ usage() {
      # 彻底卸载：恢复网络设置并删除 tcp-tune 命令、所有历史备份与锁文件
      sudo bash tcp-tune.sh uninstall --purge --yes
 
-  7. 用家中 iperf3 单线程实测值调优
-     # 服务端启动一次性 iperf3 server，并打印客户端命令；测完自动读取服务端 JSON 结果
+  7. 用家中 iperf3 多线程 + 单线程实测调优
+     # 服务端依次启动两次临时 iperf3 server：先 8 线程测容量，再 1 线程测单流
      sudo bash tcp-tune.sh iperf3 --iperf3-port 5201
-     # 家中电脑执行（-P 1 单线程；-R 让服务端发送，正好测试 BBR+FQ 的发送方向）：
-     #   iperf3 -c <服务器公网IP> -p 5201 -t 10 -P 1 -R
-     # 完成后脚本会用实测吞吐生成方案并询问确认；如已有 JSON，可用 --iperf3-result FILE
-     sudo bash tcp-tune.sh iperf3 --iperf3-result /path/to/iperf3.json --yes
+     # 按提示先后执行（-R 让服务端发送，正好测试 BBR+FQ 的发送方向）：
+     #   iperf3 -c <服务器公网IP> -p 5201 -t 10 -P 8 -R   # 多线程测容量
+     #   iperf3 -c <服务器公网IP> -p 5201 -t 10 -P 1 -R   # 单线程看单流
+     # 脚本用多线程容量重算带宽/BDP/缓冲；单线程值用于评估单流利用率
+     # 如已有 JSON（可各给一份），可用 --iperf3-result FILE 重复指定：
+     sudo bash tcp-tune.sh iperf3 --iperf3-result multi.json \
+       --iperf3-result single.json --yes
 
 ================================================================================
 四、关键机制与使用说明
@@ -560,10 +579,11 @@ usage() {
   • TCP 缓冲与抗重传保护：接收与发送上限分离计算（发送侧略严于接收侧，默认 streaming 约 2.2×/1.7× BDP，
     封顶 64/48 MiB 并受内存分档约束），防止在 DMIT 等端口限速（Policer）线路上因窗口过大引发 BBR 突发丢包
     与高重传；仍偏高时可用 --max-buffer-mib 24（或 32）进一步收紧，或填客户端实际可用下载带宽。
-  • iperf3 实测调优：`iperf3` 子命令在服务端起 `iperf3 -s --one-off -J`，打印带 `-R -P 1` 的客户端
-    单线程命令并等待一次测速；读取服务端 JSON 的吞吐后进入方案预览/确认流程。也可用 `--iperf3-result`
-    读取客户端侧 `iperf3 -J` JSON。实测吞吐是当时路径条件下的观察值（可能受晚高峰、policer 或窗口限制），
-    并非购买带宽；手动输入向导与快速优化也提供“iperf3 实测/手动输入”选项。
+  • iperf3 实测调优：`iperf3` 子命令先起 `iperf3 -s --one-off -J` 等 `-P 8 -R` 多线程测速，
+    再起一次等 `-P 1 -R` 单线程测速；用多线程吞吐（两者取大）作为带宽容量重算 BDP/缓冲/FQ pacing，
+    单线程值作为单流基准。单线程/多线程 < 80% 且未显式 --curve 时，自动把 CURVE 提到 1.0 优先单流窗口。
+    `--iperf3-result` 可重复给多线程/单线程各一份 JSON。实测吞吐只代表当时路径条件下的能力
+    （晚高峰、policer、窗口都可能影响），并不必然是购买带宽；向导与快速优化也提供选项式带宽来源。
   • 晚高峰 BBR+FQ 抗重传：fq 的 maxrate 是每流 pacing 上限，默认按瓶颈带宽 96% 设置（自动留 4% 余量），
     BBR 的 2.77× Startup 和 1.25× 探测突发会先在本机 fq 排队，不再撞上端口/云 policer 的硬上限被随机丢包；
     fq 哈希桶随连接队列放大（1024–16384）降低高并发哈希碰撞。该值是「每流」上限，整机聚合整形仍需
@@ -613,7 +633,7 @@ align_down() {
 
 option_takes_value() {
   case "$1" in
-    --mbps|--bandwidth-mbps|--local-mbps|--server-mbps|--rtt-ms|--rtt-host|--rtt-line|--memory-mib|--max-buffer-mib|--profile|--mode|--qdisc|--cc|--role|--interface|--curve|--cake-rate-mbps|--shape|--retrans-policy|--fq-pie-flows|--fq-maxrate-mbps|--rps|--test-port|--iperf3-port|--iperf3-host|--iperf3-wait|--iperf3-result)
+    --mbps|--bandwidth-mbps|--local-mbps|--server-mbps|--rtt-ms|--rtt-host|--rtt-line|--memory-mib|--max-buffer-mib|--profile|--mode|--qdisc|--cc|--role|--interface|--curve|--cake-rate-mbps|--shape|--retrans-policy|--fq-pie-flows|--fq-maxrate-mbps|--rps|--test-port|--iperf3-port|--iperf3-host|--iperf3-wait|--iperf3-streams|--iperf3-result)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -663,7 +683,7 @@ parse_args() {
       --cc)              [[ $# -ge 2 ]] || die "$1 缺少名称"; CC_REQUEST=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
       --role)            [[ $# -ge 2 ]] || die "$1 缺少名称"; ROLE=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
       --interface)       [[ $# -ge 2 ]] || die "$1 缺少名称"; IFACE=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
-      --curve)           [[ $# -ge 2 ]] || die "$1 缺少数值"; CURVE=$2; AUTO_FLAG_SEEN=1; shift 2 ;;
+      --curve)           [[ $# -ge 2 ]] || die "$1 缺少数值"; CURVE=$2; CURVE_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
       --cake-rate-mbps)
         [[ $# -ge 2 ]] || die "$1 缺少数值"
         CAKE_RATE_MBPS=$2; SHAPE_REQUEST=$2; TUNING_EXPLICIT=1; AUTO_FLAG_SEEN=1; shift 2 ;;
@@ -681,7 +701,8 @@ parse_args() {
       --iperf3-port)     [[ $# -ge 2 ]] || die "$1 缺少端口"; is_uint "$2" || die "--iperf3-port 必须是 1-65535 的端口"; IPERF3_PORT=$(norm_uint "$2"); (( IPERF3_PORT <= 65535 )) || die "--iperf3-port 必须是 1-65535 的端口"; shift 2 ;;
       --iperf3-host)     [[ $# -ge 2 ]] || die "$1 缺少地址"; IPERF3_HOST=$2; shift 2 ;;
       --iperf3-wait)     [[ $# -ge 2 ]] || die "$1 缺少秒数"; is_uint "$2" || die "--iperf3-wait 必须是 5-3600 的秒数"; IPERF3_WAIT=$(norm_uint "$2"); (( IPERF3_WAIT >= 5 && IPERF3_WAIT <= 3600 )) || die "--iperf3-wait 必须是 5-3600 的秒数"; shift 2 ;;
-      --iperf3-result)   [[ $# -ge 2 ]] || die "$1 缺少 JSON 文件路径"; IPERF3_RESULT_FILE=$2; shift 2 ;;
+      --iperf3-streams)  [[ $# -ge 2 ]] || die "$1 缺少数值"; is_uint "$2" || die "--iperf3-streams 必须是 2-64"; IPERF3_STREAMS=$(norm_uint "$2"); (( IPERF3_STREAMS >= 2 && IPERF3_STREAMS <= 64 )) || die "--iperf3-streams 必须是 2-64"; shift 2 ;;
+      --iperf3-result)   [[ $# -ge 2 ]] || die "$1 缺少 JSON 文件路径"; IPERF3_RESULT_FILES+=("$2"); shift 2 ;;
       --resolve-conflicts) RESOLVE_CONFLICTS=1; AUTO_FLAG_SEEN=1; shift ;;
       --absorb-orphans)  ABSORB_ORPHANS=1; AUTO_FLAG_SEEN=1; shift ;;
       --remove-cli)      UNINSTALL_REMOVE_CLI=1; shift ;;
@@ -926,82 +947,178 @@ PY
   fi
 }
 
+iperf3_store_result() {
+  local prefix=$1 bps=$2 retrans=$3 seconds=$4 streams=$5 reverse=$6 mibps
+  mibps=$(LC_ALL=C awk -v b="$bps" 'BEGIN { v=b/1000000; if (v < 1) v=1; printf "%d", int(v + 0.5) }')
+  if (( mibps > 100000 )); then mibps=100000; fi
+  printf -v "${prefix}_BPS" '%s' "$bps"
+  printf -v "${prefix}_MBPS" '%s' "$mibps"
+  printf -v "${prefix}_RETRANS" '%s' "$retrans"
+  printf -v "${prefix}_SECONDS" '%s' "$seconds"
+  printf -v "${prefix}_STREAMS" '%s' "$streams"
+  printf -v "${prefix}_REVERSE" '%s' "$reverse"
+}
+
+iperf3_show_result() {
+  local prefix=$1 label=$2
+  local bps="" mbps="" retr="" secs="" streams="" rev=""
+  case "$prefix" in
+    IPERF3_MULTI)
+      bps=$IPERF3_MULTI_BPS; mbps=$IPERF3_MULTI_MBPS; retr=$IPERF3_MULTI_RETRANS
+      secs=$IPERF3_MULTI_SECONDS; streams=$IPERF3_MULTI_STREAMS; rev=$IPERF3_MULTI_REVERSE ;;
+    IPERF3_SINGLE)
+      bps=$IPERF3_SINGLE_BPS; mbps=$IPERF3_SINGLE_MBPS; retr=$IPERF3_SINGLE_RETRANS
+      secs=$IPERF3_SINGLE_SECONDS; streams=$IPERF3_SINGLE_STREAMS; rev=$IPERF3_SINGLE_REVERSE ;;
+    *) warn "未知 iperf3 结果前缀：$prefix"; return 1 ;;
+  esac
+  local direction="客户端→服务端（上传）" text
+  [[ "$rev" != 1 ]] || direction="服务端→客户端（下载）"
+  text="$label：${mbps} Mbps（${bps} bit/s，${secs}s，${streams:-?} 流，$direction"
+  if [[ "$retr" =~ ^[0-9]+$ ]] && (( retr > 0 )); then text+="，发送侧重传 ${retr}"; fi
+  say "  • ${text}）"
+  if (( mbps == 100000 )) && LC_ALL=C awk -v b="$bps" 'BEGIN { exit !(b > 100000000000) }'; then
+    warn "实测吞吐超过 100000 Mbps 上限，已按 100000 Mbps 参与计算"
+  fi
+}
+
+iperf3_measure_live() {
+  local streams=$1 prefix=$2
+  local result tmpdir pid host server_rc=0 deadline parsed
+  detect_interface
+  host=$(detect_iperf3_host)
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/tcp-tune-iperf3.XXXXXX") || { warn "无法创建 iperf3 临时目录"; return 1; }
+  result="$tmpdir/result.json"
+  iperf3 -s --one-off -J -p "$IPERF3_PORT" > "$result" 2> "$tmpdir/stderr.log" &
+  pid=$!
+  sleep 1
+  if ! kill -0 "$pid" 2>/dev/null; then
+    warn "iperf3 服务端启动失败（端口 $IPERF3_PORT 可能被占用，或不支持 --one-off/-J）"
+    sed -n '1,3p' "$tmpdir/stderr.log" >&2 || true
+    rm -rf -- "$tmpdir"
+    return 1
+  fi
+  say "已启动临时 iperf3 服务端（TCP $IPERF3_PORT，单次测速后自动退出）。"
+  if (( streams > 1 )); then
+    say "请在家里电脑执行【多线程容量】命令（-P $streams；-R 表示由服务端发往客户端）："
+  else
+    say "请在家里电脑执行【单线程基准】命令（-P 1；-R 表示由服务端发往客户端）："
+  fi
+  say
+  say "    iperf3 -c $host -p $IPERF3_PORT -t 10 -P $streams -R"
+  say
+  say "若 $host 是内网地址，请替换为服务器公网 IP；并在防火墙/安全组放行 TCP $IPERF3_PORT。"
+  say "等待客户端连接（最长 ${IPERF3_WAIT} 秒，Ctrl-C 可取消）..."
+  deadline=$((SECONDS + IPERF3_WAIT))
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      warn "等待 iperf3 客户端超时（${IPERF3_WAIT} 秒），未取得测速结果"
+      rm -rf -- "$tmpdir"
+      return 1
+    fi
+    sleep 1
+  done
+  wait "$pid" || server_rc=$?
+  if (( server_rc != 0 )) || [[ ! -s "$result" ]]; then
+    warn "iperf3 服务端未取得有效结果（退出码 $server_rc）"
+    sed -n '1,5p' "$tmpdir/stderr.log" >&2 || true
+    rm -rf -- "$tmpdir"
+    return 1
+  fi
+  if ! parsed=$(parse_iperf3_json "$result"); then
+    warn "无法解析 iperf3 JSON 结果：$result"
+    rm -rf -- "$tmpdir"
+    return 1
+  fi
+  rm -rf -- "$tmpdir"
+  local bps retrans seconds found_streams reverse
+  IFS=$'\t' read -r bps retrans seconds found_streams reverse <<< "$parsed"
+  if ! LC_ALL=C awk -v b="$bps" 'BEGIN { exit !(b + 0 > 0) }'; then
+    warn "iperf3 结果中的吞吐为 0 或无效（可能测速未完成 / 客户端只用单端统计）"
+    return 1
+  fi
+  iperf3_store_result "$prefix" "$bps" "$retrans" "$seconds" "$found_streams" "$reverse"
+  return 0
+}
+
 iperf3_measure() {
   iperf3_require
   if ! is_uint "$IPERF3_PORT" || (( IPERF3_PORT > 65535 )); then die "--iperf3-port 必须是 1-65535 的端口"; fi
   if ! is_uint "$IPERF3_WAIT" || (( IPERF3_WAIT < 5 || IPERF3_WAIT > 3600 )); then die "--iperf3-wait 必须是 5-3600 的秒数"; fi
+  if ! is_uint "$IPERF3_STREAMS" || (( IPERF3_STREAMS < 2 || IPERF3_STREAMS > 64 )); then die "--iperf3-streams 必须是 2-64"; fi
 
-  local result="" tmpdir="" pid="" host="" server_rc=0 deadline=0 parsed
-  if [[ -n "$IPERF3_RESULT_FILE" ]]; then
-    [[ -f "$IPERF3_RESULT_FILE" && -r "$IPERF3_RESULT_FILE" ]] \
-      || { warn "无法读取 iperf3 JSON 文件：$IPERF3_RESULT_FILE"; return 1; }
-    result=$IPERF3_RESULT_FILE
-    info "读取已有 iperf3 JSON：$result"
-  else
-    detect_interface
-    host=$(detect_iperf3_host)
-    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/tcp-tune-iperf3.XXXXXX") || { warn "无法创建 iperf3 临时目录"; return 1; }
-    result="$tmpdir/result.json"
-    iperf3 -s --one-off -J -p "$IPERF3_PORT" > "$result" 2> "$tmpdir/stderr.log" &
-    pid=$!
-    sleep 1
-    if ! kill -0 "$pid" 2>/dev/null; then
-      warn "iperf3 服务端启动失败（端口 $IPERF3_PORT 可能被占用，或不支持 --one-off/-J）"
-      sed -n '1,3p' "$tmpdir/stderr.log" >&2 || true
-      rm -rf -- "$tmpdir"
-      return 1
-    fi
-    say "已启动临时 iperf3 服务端（TCP $IPERF3_PORT，单次测速后自动退出）。"
-    say "请在家里电脑执行以下单线程命令（-P 1；-R 表示由服务端发往客户端，正是本脚本调优的方向）："
-    say
-    say "    iperf3 -c $host -p $IPERF3_PORT -t 10 -P 1 -R"
-    say
-    say "若 $host 是内网地址，请替换为服务器公网 IP；并在防火墙/安全组放行 TCP $IPERF3_PORT。"
-    say "等待客户端连接（最长 ${IPERF3_WAIT} 秒，Ctrl-C 可取消）..."
-    deadline=$((SECONDS + IPERF3_WAIT))
-    while kill -0 "$pid" 2>/dev/null; do
-      if (( SECONDS >= deadline )); then
-        kill "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-        warn "等待 iperf3 客户端超时（${IPERF3_WAIT} 秒），未取得测速结果"
-        rm -rf -- "$tmpdir"
+  IPERF3_MBPS=""
+  IPERF3_MULTI_BPS=""; IPERF3_MULTI_MBPS=""
+  IPERF3_SINGLE_BPS=""; IPERF3_SINGLE_MBPS=""
+
+  local file parsed bps retr secs streams reverse prefix capacity ratio
+  if ((${#IPERF3_RESULT_FILES[@]})); then
+    for file in "${IPERF3_RESULT_FILES[@]}"; do
+      [[ -f "$file" && -r "$file" ]] || { warn "无法读取 iperf3 JSON 文件：$file"; return 1; }
+      if ! parsed=$(parse_iperf3_json "$file"); then
+        warn "无法解析 iperf3 JSON 结果：$file"
         return 1
       fi
-      sleep 1
+      IFS=$'\t' read -r bps retr secs streams reverse <<< "$parsed"
+      if ! LC_ALL=C awk -v b="$bps" 'BEGIN { exit !(b + 0 > 0) }'; then
+        warn "iperf3 结果中的吞吐为 0 或无效：$file"
+        return 1
+      fi
+      if (( streams <= 1 )); then prefix=IPERF3_SINGLE; else prefix=IPERF3_MULTI; fi
+      iperf3_store_result "$prefix" "$bps" "$retr" "$secs" "$streams" "$reverse"
+      info "读取已有 iperf3 JSON（${streams:-?} 流）：$file"
+      if [[ "$prefix" == IPERF3_MULTI ]]; then
+        iperf3_show_result IPERF3_MULTI "多线程实测"
+      else
+        iperf3_show_result IPERF3_SINGLE "单线程实测"
+      fi
     done
-    wait "$pid" || server_rc=$?
-    if (( server_rc != 0 )) || [[ ! -s "$result" ]]; then
-      warn "iperf3 服务端未取得有效结果（退出码 $server_rc）"
-      sed -n '1,5p' "$tmpdir/stderr.log" >&2 || true
-      rm -rf -- "$tmpdir"
-      return 1
+  else
+    say "iperf3 实测分两步：先用 ${IPERF3_STREAMS} 线程测带宽瓶颈，再用 1 线程测单流可达速度。"
+    say "请按提示分两次执行客户端命令；两次都完成后再自动计算参数（Ctrl-C 可取消）。"
+    if ! iperf3_measure_live "$IPERF3_STREAMS" IPERF3_MULTI; then return 1; fi
+    iperf3_show_result IPERF3_MULTI "多线程实测"
+    if iperf3_measure_live 1 IPERF3_SINGLE; then
+      iperf3_show_result IPERF3_SINGLE "单线程实测"
+    else
+      warn "单线程基准未取得结果；继续使用多线程容量调优（不计算单线程利用率）"
     fi
   fi
 
-  if ! parsed=$(parse_iperf3_json "$result"); then
-    warn "无法解析 iperf3 JSON 结果：$result"
-    [[ -z "$tmpdir" ]] || rm -rf -- "$tmpdir"
+  if [[ -z "$IPERF3_MULTI_MBPS" && -n "$IPERF3_SINGLE_MBPS" ]]; then
+    warn "只拿到单线程结果，无法确认带宽瓶颈；将按单线程吞吐作为带宽输入（建议补多线程结果）"
+  elif [[ -z "$IPERF3_MULTI_MBPS" && -z "$IPERF3_SINGLE_MBPS" ]]; then
+    warn "没有可用的 iperf3 测试结果"
     return 1
   fi
-  IFS=$'\t' read -r IPERF3_BPS IPERF3_RETRANS IPERF3_SECONDS IPERF3_STREAMS IPERF3_REVERSE <<< "$parsed"
-  if ! LC_ALL=C awk -v b="$IPERF3_BPS" 'BEGIN { exit !(b + 0 > 0) }'; then
-    warn "iperf3 结果中的吞吐为 0 或无效（可能测速未完成 / 客户端只用单端统计）"
-    [[ -z "$tmpdir" ]] || rm -rf -- "$tmpdir"
-    return 1
+
+  capacity=0
+  if [[ -n "$IPERF3_MULTI_MBPS" ]]; then capacity=$IPERF3_MULTI_MBPS; fi
+  if [[ -n "$IPERF3_SINGLE_MBPS" ]] && (( IPERF3_SINGLE_MBPS > capacity )); then
+    if [[ -n "$IPERF3_MULTI_MBPS" ]]; then
+      warn "单线程实测（$IPERF3_SINGLE_MBPS Mbps）高于多线程（$IPERF3_MULTI_MBPS Mbps）；按较大值作为容量（可能测速受干扰）"
+    fi
+    capacity=$IPERF3_SINGLE_MBPS
   fi
-  local capped=0
-  IPERF3_MBPS=$(LC_ALL=C awk -v b="$IPERF3_BPS" 'BEGIN { v=b/1000000; if (v < 1) v=1; printf "%d", int(v + 0.5) }')
-  if (( IPERF3_MBPS > 100000 )); then IPERF3_MBPS=100000; capped=1; fi
-  [[ -z "$tmpdir" ]] || rm -rf -- "$tmpdir"
-  local direction="客户端→服务端（上传）" mode_desc="单线程"
-  [[ "$IPERF3_REVERSE" != 1 ]] || direction="服务端→客户端（下载）"
-  [[ "$IPERF3_STREAMS" == 1 ]] || mode_desc="流数 ${IPERF3_STREAMS:-未知}"
-  say
-  ok "iperf3 ${mode_desc}测速完成：${IPERF3_MBPS} Mbps（原始 ${IPERF3_BPS} bit/s，${IPERF3_SECONDS}s，$direction）"
-  (( capped == 0 )) || warn "实测吞吐超过 100000 Mbps，已按上限 100000 Mbps 参与计算"
-  if [[ "$IPERF3_RETRANS" =~ ^[0-9]+$ ]] && (( IPERF3_RETRANS > 0 )); then
-    info "服务端发送侧重传段数：$IPERF3_RETRANS（如持续偏高，可再配合 --max-buffer-mib 收敛）"
+  (( capacity > 0 )) || { warn "没有可用的 iperf3 测试结果"; return 1; }
+  IPERF3_MBPS=$capacity
+
+  if [[ -n "$IPERF3_MULTI_MBPS" && -n "$IPERF3_SINGLE_MBPS" ]]; then
+    ratio=$(( IPERF3_SINGLE_MBPS * 100 / IPERF3_MULTI_MBPS ))
+    info "单线程 / 多线程 = ${IPERF3_SINGLE_MBPS} / ${IPERF3_MULTI_MBPS} Mbps（${ratio}%）"
+    if (( ratio < 80 )); then
+      if (( CURVE_EXPLICIT == 0 )); then
+        if [[ "$CURVE" != "1.0" ]]; then
+          CURVE="1.0"; CURVE_STEP=10; CURVE_PCT=100
+          info "单流利用率偏低：已把缓冲/队列倍率 CURVE 提到 1.0，优先单流窗口（可用 --curve 覆盖）"
+        fi
+      else
+        info "单流利用率偏低；保留你指定的 CURVE=$CURVE，必要时可考虑 --curve 1.0"
+      fi
+    fi
   fi
+  info "用于计算的带宽容量：${IPERF3_MBPS} Mbps"
   return 0
 }
 
@@ -1319,7 +1436,7 @@ choose_bandwidth_source() {
   while true; do
     choose_option source "瓶颈带宽来源" 1 \
       'manual|手动输入本地宽带与服务器端口' \
-      'iperf3|iperf3 单线程实测（服务端启动 server，家中客户端测试）'
+      'iperf3|iperf3 多线程+单线程实测（服务端启动 server，家中客户端测试）'
     case "$source" in
       manual)
         LOCAL_MBPS=$(prompt_uint "本地宽带（Mbps）" "1000" 1 100000) || return 1
@@ -1333,10 +1450,10 @@ choose_bandwidth_source() {
         fi
         if iperf3_measure; then
           LOCAL_MBPS=$IPERF3_MBPS; SERVER_MBPS=$IPERF3_MBPS
-          info "已把 iperf3 单线程实测值 ${IPERF3_MBPS} Mbps 同时填入本地宽带与服务器端口"
+          info "已把 iperf3 实测容量 ${IPERF3_MBPS} Mbps 同时填入本地宽带与服务器端口"
           return 0
         fi
-        warn "iperf3 单线程测速未完成，可重试或改用手动输入"
+        warn "iperf3 测速未完成，可重试或改用手动输入"
         ;;
     esac
   done
@@ -1344,10 +1461,10 @@ choose_bandwidth_source() {
 
 iperf3_tune() {
   local choice
-  iperf3_measure || die "iperf3 单线程测速失败，未修改任何配置"
+  iperf3_measure || die "iperf3 测速失败，未修改任何配置"
   if is_interactive; then
     choose_option choice "如何使用 iperf3 实测结果（${IPERF3_MBPS} Mbps）" 1 \
-      'measured|用实测单线程吞吐作为瓶颈带宽并继续调优' \
+      'measured|用实测容量作为瓶颈带宽并继续调优（推荐）' \
       'manual|手动输入其他瓶颈带宽' \
       'cancel|取消'
     case "$choice" in
@@ -1362,11 +1479,11 @@ iperf3_tune() {
     esac
   fi
   if [[ -n "$LOCAL_MBPS" || -n "$SERVER_MBPS" ]]; then
-    warn "将使用实测单线程吞吐 ${IPERF3_MBPS} Mbps 覆盖先前指定的带宽参数"
+    warn "将使用实测容量 ${IPERF3_MBPS} Mbps 覆盖先前指定的带宽参数"
   fi
   LOCAL_MBPS=$IPERF3_MBPS
   SERVER_MBPS=$IPERF3_MBPS
-  info "实测值是当前条件下观察到的吞吐，不等于线路容量；后续可用 --mbps 改回已知容量"
+  info "容量取多线程/单线程中的较大实测值；后续可用 --mbps 改回已知线路容量"
   quick_setup
 }
 
@@ -1377,7 +1494,7 @@ wizard() {
   say "${C_BOLD}TCP 性能调优向导 v${VERSION}${C_RESET}"
   say "默认：BBR + FQ + 不整形；直接按回车即可采用默认值。"
   say "带宽优先填【可信的瓶颈容量】，可参考同端点多连接测速结果。"
-  say "若选 iperf3 单线程实测，它只是当前条件下的吞吐基准，不一定等于线路容量。"
+  say "若选 iperf3 实测，会先多线程测容量再单线程测单流；它只代表当前条件，不一定等于线路容量。"
   say "整形模式按此值限制出口；不整形模式用它计算缓冲，不限速。"
   say
   choose_bandwidth_source || return 0
@@ -1578,7 +1695,7 @@ main_menu() {
     say '  7) 切换调优模式'
     say '  8) 快速优化（推荐：带宽、RTT、模式）'
     say '  9) 单独调整队列 / 拥塞控制 / 整形 / 缓冲上限 / FQ pacing'
-    say ' 10) iperf3 单线程测速并据此调优（家中客户端配合）'
+    say ' 10) iperf3 多线程+单线程测速并据此调优（家中客户端配合）'
     say '  0) 退出'
     read -r -p '请选择 [8]: ' choice || return 0
     choice=${choice#"${choice%%[![:space:]]*}"}
@@ -4089,7 +4206,7 @@ main() {
   if (( UNINSTALL_REMOVE_CLI || UNINSTALL_PURGE )); then
     [[ "$ACTION" == uninstall ]] || die "--remove-cli / --purge 仅用于 uninstall"
   fi
-  if [[ -n "$IPERF3_RESULT_FILE" && "$ACTION" != iperf3 ]]; then
+  if (( ${#IPERF3_RESULT_FILES[@]} )) && [[ "$ACTION" != iperf3 ]]; then
     die "--iperf3-result 仅用于 iperf3 子命令"
   fi
   if (( DRY_RUN )); then
