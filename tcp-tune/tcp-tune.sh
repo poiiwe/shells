@@ -10,6 +10,9 @@
 #   - 新增按内存容量分档的单连接上限（≤512M:16/12MiB、1G:32/24MiB、2G:48/36MiB、4G:64/48MiB、8G+:96/64MiB），并适度收紧全局 tcp_mem 占用。
 #   - 新增 `--max-buffer-mib N`（或 `auto`），支持在重度限速/丢包线路上显式手动封顶单连接缓冲（如 24 或 32 MiB）。
 #   - 收紧 `sch_fq` 初始突发量子（`initial_quantum` 由 24×MTU 降至 10~13×MTU）与单流包队列上限，减少新流起速突发丢包；非交互零参数 `auto` 默认带宽由 1000 Mbps 下调至更稳健的 500 Mbps。
+# v3.9.2:
+# · iperf3 临时服务端默认端口由 5201 改为不常见的 28443，降低与常见服务/默认 iperf3 冲突；
+#   `--iperf3-port N` 仍可覆盖，帮助与示例（含 diagnose --test-port）同步更新。
 # v3.9.1:
 # · iperf3 交互流程增加测试方式选择：
 #   - 可选「仅单线程」（-P 1，一轮完成）或「单线程 + 多线程」（-P 8 测容量再 -P 1 测单流，默认）；
@@ -113,7 +116,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2) ))
   exit 1
 fi
 
-VERSION="3.9.1"
+VERSION="3.9.2"
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 CLI_FILE="/usr/local/sbin/tcp-tune"
 CONFIG_FILE="/etc/sysctl.d/99-tcp-tune.conf"
@@ -162,7 +165,8 @@ RTT_JITTER_MS=""
 RTT_RECEIVED=""
 RTT_LOSS_PCT=""
 RTT_SOURCE="manual"
-IPERF3_PORT="5201"
+# 默认避开 iperf3 官方 5201 与其他常见服务端口；可用 --iperf3-port 覆盖。
+IPERF3_PORT="28443"
 IPERF3_HOST=""
 IPERF3_WAIT="180"
 IPERF3_RESULT_FILES=()
@@ -474,7 +478,7 @@ usage() {
     --remove-cli             仅用于 uninstall：卸载网络配置的同时删除 /usr/local/sbin/tcp-tune 命令
     --purge                  仅用于 uninstall：彻底卸载（同时删除 tcp-tune 命令、全部备份与锁文件）
     --test-port N            仅用于 diagnose：按本机源/目标端口 N（1-65535）筛选活动连接
-    --iperf3-port N          仅用于 iperf3：临时服务端端口（默认 5201，测完自动退出）
+    --iperf3-port N          仅用于 iperf3：临时服务端端口（默认 28443，测完自动退出）
     --iperf3-host HOST       仅用于 iperf3：客户端命令显示的服务器地址（NAT 后请填公网 IP）
     --iperf3-wait N          仅用于 iperf3：等待客户端连接的最长秒数（默认 180，5-3600）
     --iperf3-streams N       仅用于 iperf3：多线程容量测试并发流数（默认 8，2-64）
@@ -543,8 +547,8 @@ usage() {
      # 查看当前拥塞算法、rmem/wmem、tcp_rmem/tcp_wmem、qdisc 与整机重传率
      bash tcp-tune.sh status
 
-     # 在 iperf3 测速进行时，针对 5201 端口诊断是否受对端窗口（rwnd）或发送缓冲（sndbuf）限制
-     bash tcp-tune.sh diagnose --test-port 5201
+     # 在 iperf3 测速进行时，针对 28443 端口诊断是否受对端窗口（rwnd）或发送缓冲（sndbuf）限制
+     bash tcp-tune.sh diagnose --test-port 28443
 
      # 单独测试自定义目标 RTT（例如客户端所在地域节点）
      bash tcp-tune.sh rtt --rtt-host 1.1.1.1
@@ -568,10 +572,10 @@ usage() {
   7. 用家中 iperf3 多线程 + 单线程实测调优
      # 交互中可选：单线程 + 多线程（推荐），或仅单线程
      # both 会依次启动两次临时 iperf3 server：先 8 线程测容量，再 1 线程测单流
-     sudo bash tcp-tune.sh iperf3 --iperf3-port 5201
+     sudo bash tcp-tune.sh iperf3
      # 按提示先后执行（-R 让服务端发送，正好测试 BBR+FQ 的发送方向）：
-     #   iperf3 -c <服务器公网IP> -p 5201 -t 10 -P 8 -R   # 多线程测容量
-     #   iperf3 -c <服务器公网IP> -p 5201 -t 10 -P 1 -R   # 单线程看单流
+     #   iperf3 -c <服务器公网IP> -p 28443 -t 10 -P 8 -R   # 多线程测容量
+     #   iperf3 -c <服务器公网IP> -p 28443 -t 10 -P 1 -R   # 单线程看单流
      # 脚本用多线程容量重算带宽/BDP/缓冲；单线程值用于评估单流利用率
      # 仅单线程：sudo bash tcp-tune.sh iperf3 --iperf3-mode single
      # 如已有 JSON（可各给一份），可用 --iperf3-result FILE 重复指定：
